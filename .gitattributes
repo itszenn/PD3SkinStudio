@@ -1,0 +1,2 @@
+# Keep every file byte for byte, because many are built into the exe.
+* -text

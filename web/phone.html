@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phone</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="phone.css">
+</head>
+<body data-editor="phone">
+<canvas id="wall" width="32" height="64" aria-hidden="true"></canvas>
+<svg id="lenses" width="0" height="0" aria-hidden="true"></svg>
+
+<div id="phones">
+  <button class="phone" data-screen="1"><canvas width="256" height="512"></canvas><span>Start</span></button>
+  <button class="phone" data-screen="2"><canvas width="256" height="512"></canvas><span>Working</span></button>
+  <button class="phone" data-screen="3"><canvas width="256" height="512"></canvas><span>Success</span></button>
+  <button class="phone" data-screen="4"><canvas width="256" height="512"></canvas><span>Failed</span></button>
+</div>
+
+<header class="glass" data-radius="26">
+  <nav aria-label="Editor"><button data-show="pillow">Pillow</button><button data-show="phone">Phone</button></nav>
+  <button id="folder" class="path" title="Change the mod folder"><span id="folderName"></span><b>Change</b></button>
+</header>
+
+<section id="setup" class="glass" data-radius="32" hidden>
+  <h2>Make your own phone screen mod</h2>
+  <p>This tool makes a new mod in your game, with sample pictures you can replace. It is shown instead of any other phone screen mod you have, and those stay as they are.</p>
+  <p>The game also needs <b>Animated phone Master</b>, which plays the animation. Unpack it into <code>PAYDAY3\Content\Paks\~mods</code>.</p>
+  <p class="warn" id="problem" hidden></p>
+  <div class="actions">
+    <button id="install" class="btn primary">Make a new mod</button>
+    <button id="pick" class="btn">Edit an existing mod</button>
+  </div>
+</section>
+
+<main class="glass" data-radius="34">
+  <div class="tabs" role="tablist">
+    <i id="thumb"></i>
+    <button role="tab" data-screen="1">Start</button>
+    <button role="tab" data-screen="2">Working</button>
+    <button role="tab" data-screen="3">Success</button>
+    <button role="tab" data-screen="4">Failed</button>
+  </div>
+  <div class="work">
+    <canvas id="crop" width="256" height="512" tabindex="0" aria-label="Picture position. Drag or use the arrow keys to move, scroll to zoom."></canvas>
+    <div class="tools">
+      <button id="open" class="btn strong">Picture, GIF or video</button>
+      <label>Size <output id="zoomOut"></output><input id="zoom" type="range" min="-2" max="2" step="0.01"></label>
+      <label>Rotation <output id="rotOut"></output><input id="rot" type="range" min="-180" max="180" step="1"></label>
+      <div class="row">
+        <button id="cover" class="btn">Fill</button>
+        <button id="contain" class="btn">Fit</button>
+        <button id="turn" class="btn">90°</button>
+        <button id="flip" class="btn" aria-pressed="false">Mirror</button>
+      </div>
+      <label class="color">Background <input id="bg" type="color"></label>
+      <button id="undo" class="btn">Undo this screen</button>
+    </div>
+  </div>
+  <div class="lower">
+    <div id="clip" hidden>
+      <p class="times"><b id="range"></b><span id="picked"></span></p>
+      <div id="trim">
+        <canvas id="strip" width="928" height="112"></canvas>
+        <i class="dim" id="dimLeft"></i><i class="dim" id="dimRight"></i>
+        <div id="part">
+          <i data-part="move" role="slider" tabindex="0" aria-label="Move the part"></i>
+          <i data-part="start" role="slider" tabindex="0" aria-label="Start of the part"></i>
+          <i data-part="end" role="slider" tabindex="0" aria-label="End of the part"></i>
+          <i id="head"></i>
+        </div>
+      </div>
+      <div id="wholeBox"><canvas id="whole" width="928" height="56"></canvas><i id="spot"></i></div>
+      <p class="hint" id="how"></p>
+    </div>
+    <p class="hint" id="info"></p>
+    <div class="row">
+      <button id="toAll" class="btn">Use on all screens</button>
+      <button id="play" class="btn" aria-pressed="true">Pause preview</button>
+    </div>
+    <hr>
+    <p class="hint">Speed 1.00 plays the whole loop once a second. The settings below are shared by all four screens.</p>
+    <label>Speed <output id="speedOut"></output><input id="speed" type="range" min="0.1" max="6" step="0.01"></label>
+    <button id="match" class="btn">Match the original speed</button>
+    <label class="switch">Frames <select id="frames"><option>12</option><option>24</option><option>32</option><option>48</option><option>64</option><option>96</option><option>128</option></select></label>
+    <label class="switch">Smudges and reflections <input id="gloss" type="checkbox" role="switch"></label>
+    <p class="hint warn" id="master" hidden>The "Animated phone Master" mod was not found. Without it the phone screen stays empty in the game.</p>
+  </div>
+</main>
+
+<footer class="glass" data-radius="32">
+  <button id="make" class="btn" hidden>My own mod</button>
+  <button id="reset" class="btn">Reset</button>
+  <button id="apply" class="btn primary">Apply to mod</button>
+</footer>
+
+<div id="toast" role="status" aria-live="polite"></div>
+<div id="drop" aria-hidden="true"><span></span></div>
+<input id="file" type="file" accept="image/*,video/*,.mkv" hidden>
+<dialog id="confirm">
+  <p>Go back to the sample pictures and settings? What is applied now will be lost.</p>
+  <form method="dialog"><button class="btn" value="no">Cancel</button><button class="btn primary" value="yes">Reset</button></form>
+</dialog>
+<script src="common.js"></script>
+<script src="glass.js"></script>
+<script src="phone.js"></script>
+</body>
+</html>

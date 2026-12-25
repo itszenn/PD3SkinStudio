@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pillow</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-editor="pillow">
+<div id="wall" aria-hidden="true"></div>
+<canvas id="stage" aria-label="3D preview of the pillow. Drag to turn it."></canvas>
+<span class="cap" id="capOld" hidden>Original</span>
+<span class="cap" id="capNew" hidden>Changed</span>
+<svg id="lenses" width="0" height="0" aria-hidden="true"></svg>
+
+<header class="glass" data-radius="26">
+  <nav aria-label="Editor"><button data-show="pillow">Pillow</button><button data-show="phone">Phone</button></nav>
+  <button id="folder" class="path" title="Change the mod folder"><span id="folderName"></span><b>Change</b></button>
+</header>
+
+<section id="setup" class="glass" data-radius="32" hidden>
+  <h2>Add the pillow to your game</h2>
+  <p>No pillow mod was found. This tool can add one: a plain pillow that replaces the loot bag, ready for your own picture.</p>
+  <p>The game also needs <b>PDML</b> (PAYDAY 3 Mod Loader) in its <code>PAYDAY3\Mods</code> folder.</p>
+  <p class="warn" id="problem" hidden></p>
+  <div class="actions">
+    <button id="install" class="btn primary">Add the pillow mod</button>
+    <button id="search" class="btn">Search again</button>
+    <button id="pick" class="btn">Choose folder</button>
+  </div>
+</section>
+
+<main class="glass" data-radius="34">
+  <div class="tabs" role="tablist">
+    <i id="thumb"></i>
+    <button role="tab" id="tab-front" data-face="front" aria-selected="true">Front</button>
+    <button role="tab" id="tab-back" data-face="back" aria-selected="false">Back</button>
+    <button role="tab" id="tab-size" aria-selected="false">Shape</button>
+  </div>
+  <p class="hint warn" id="loader" hidden>PDML (PAYDAY 3 Mod Loader) was not found next to this mod. The game needs it to show the pillow.</p>
+  <div class="work">
+    <canvas id="crop" width="324" height="1024" tabindex="0" aria-label="Picture position. Drag or use the arrow keys to move, scroll to zoom."></canvas>
+    <div class="tools">
+      <button id="open" class="btn strong">Choose picture</button>
+      <p class="hint">You can also drop a picture here or paste it with Ctrl+V.</p>
+      <label>Size <output id="zoomOut"></output><input id="zoom" type="range" min="-1.4" max="1.8" step="0.01"></label>
+      <label>Rotation <output id="rotOut"></output><input id="rot" type="range" min="-180" max="180" step="1"></label>
+      <div class="row">
+        <button id="cover" class="btn">Fill</button>
+        <button id="contain" class="btn">Fit</button>
+        <button id="turn" class="btn">Turn 90°</button>
+        <button id="flip" class="btn" aria-pressed="false">Mirror</button>
+      </div>
+      <label class="color">Background <input id="bg" type="color"></label>
+      <button id="copy" class="btn"></button>
+      <button id="reset" class="btn">Undo this side</button>
+    </div>
+  </div>
+  <div class="sizes" hidden>
+    <button id="preset" class="btn strong">Show the picture better</button>
+    <label>Width <output id="widthOut"></output><input id="width" type="range" min="0.8" max="1.6" step="0.05"></label>
+    <label>Thickness <output id="thicknessOut"></output><input id="thickness" type="range" min="0.4" max="1.2" step="0.05"></label>
+    <label>Flatness <output id="flatOut"></output><input id="flat" type="range" min="0" max="1" step="0.05"></label>
+    <hr>
+    <label>Carried <output id="wornOut"></output><input id="worn" type="range" min="0.5" max="2" step="0.05"></label>
+    <label>On the ground <output id="worldOut"></output><input id="world" type="range" min="0.5" max="2" step="0.05"></label>
+    <label>First person <output id="fpOut"></output><input id="fp" type="range" min="0.5" max="2" step="0.05"></label>
+    <label class="switch">Keep it straight when thrown <input id="rigid" type="checkbox" role="switch"></label>
+    <label class="switch" id="randomRow">Random side up when thrown <input id="random" type="checkbox" role="switch"></label>
+    <button id="sizeReset" class="btn">Back to original shape</button>
+    <p class="hint">Only the look changes; collision stays the same. A very large pillow can clip into bodies and walls.</p>
+  </div>
+</main>
+
+<footer class="glass" data-radius="32">
+  <button id="reset-all" class="btn">Reset</button>
+  <button id="export" class="btn">Save PNG</button>
+  <button id="apply" class="btn primary">Apply to mod</button>
+</footer>
+
+<div id="toast" role="status" aria-live="polite"></div>
+<div id="drop" aria-hidden="true"><span></span></div>
+<input id="file" type="file" accept="image/*" hidden>
+<dialog id="confirm">
+  <p>Go back to a plain pillow in the default shape and size? What is applied now will be lost.</p>
+  <form method="dialog"><button class="btn" value="no">Cancel</button><button class="btn primary" value="yes">Reset</button></form>
+</dialog>
+<script src="common.js"></script>
+<script src="glass.js"></script>
+<script src="model.js"></script>
+<script src="pillow.js"></script>
+</body>
+</html>

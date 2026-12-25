@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PD3 Skin Studio</title>
+<link rel="icon" href="data:,">
+<style>
+html, body { height: 100%; margin: 0; overflow: hidden; background: #15171c; }
+iframe { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; }
+[hidden] { display: none; }
+#about { position: fixed; left: 24px; bottom: 14px; padding: 4px 8px; border: 0; border-radius: 8px; background: none; color: #fffa; font: 12px "Segoe UI", sans-serif; cursor: pointer; text-shadow: 0 1px 3px #000a; }
+#about:hover { color: #fff; }
+dialog { width: min(760px, 86vw); height: 78vh; padding: 20px; box-sizing: border-box; border: 0; border-radius: 24px; background: #22252e; color: #fff; font: 14px "Segoe UI", sans-serif; }
+dialog[open] { display: flex; flex-direction: column; gap: 14px; }
+dialog::backdrop { background: #0008; }
+pre { flex: 1; margin: 0; overflow: auto; white-space: pre-wrap; user-select: text; font: 12px Consolas, monospace; color: #fffc; }
+dialog button { align-self: flex-end; height: 36px; padding: 0 22px; border: 0; border-radius: 18px; background: #fff; color: #15171c; font: 600 14px "Segoe UI", sans-serif; cursor: pointer; }
+</style>
+</head>
+<body>
+<iframe id="pillow" src="pillow.html" title="Loot bag pillow editor"></iframe>
+<iframe id="phone" title="Phone screen editor" hidden></iframe>
+<button id="about">Licenses</button>
+<dialog id="licenses" aria-label="Licenses"><pre id="text" tabindex="0"></pre><form method="dialog" style="display:contents"><button>Close</button></form></dialog>
+<script>
+document.getElementById("about").onclick = async () => {
+  const text = document.getElementById("text");
+  document.getElementById("licenses").showModal();
+  text.textContent ||= await (await fetch("licenses.txt")).text();
+};
+// Both editors stay loaded, so switching keeps unsaved edits.
+function show(name) {
+  for (const f of document.querySelectorAll("iframe")) {
+    f.hidden = f.id !== name;
+    if (f.id === name) { if (!f.src) f.src = name + ".html"; f.focus(); }
+  }
+}
+addEventListener("dragover", e => e.preventDefault());
+addEventListener("drop", e => e.preventDefault());
+</script>
+</body>
+</html>

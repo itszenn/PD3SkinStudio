@@ -1,0 +1,574 @@
+//! The BodyPillowLoot mod: picture, size, shape and stiffness of the pillow.
+use crate::error::{Error, Result, err, fail};
+use crate::iostore::{Store, commit, find, keep, pair, walk};
+use crate::shape::{Shape, V3, bounds, deform, unit};
+use crate::{base, bc1, flip};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+
+const FILE: &str = "BodyPillowLoot_P.utoc";
+const PLATFORMS: [&str; 2] = ["Windows", "WinGDK"];
+const TEXTURE: [u8; 8] = [0x1d, 0xe0, 0x75, 0x2d, 0xe2, 0xee, 0x17, 0x54]; // Textures/T_BodyPillow
+pub const SIZE: usize = 1024;
+const PLAIN: [u8; 3] = [232, 227, 218];
+const VERTICES: usize = 7980;
+const INDICES: usize = 37092;
+// Distances from the vertex position buffer to the other buffers.
+const TANGENTS: isize = 95802;
+const UVS: isize = 223490;
+const TRIANGLES: isize = -74184;
+const WEIGHTS: isize = 351204; // four bone slots and four weights per point
+const BONE_MAP: [u8; 10] = [3, 0, 0, 0, 1, 0, 2, 0, 0, 0];
+const ROOT_SLOT: u8 = 2;
+const BULK_MIPS: [usize; 4] = [1024, 512, 256, 128];
+const INLINE_MIPS: [usize; 7] = [64, 32, 16, 8, 4, 2, 1];
+/// Settings kept behind the .ucas data, where the game does not look.
+const MARK: &[u8] = b"PillowSkinStudio";
+
+struct Mesh {
+    name: &'static str,
+    package: [u8; 8],
+    /// Size of the asset, to recognise other versions of the model.
+    length: usize,
+    /// Bounding box: centre, half size, radius.
+    bounds: usize,
+    positions: usize,
+    /// Half the original length in cm.
+    half: f64,
+    /// Which side stays in place per axis: -1 lowest, 0 centre, 1 highest.
+    anchor: V3,
+    /// Axes that hold width, length and thickness.
+    axes: [usize; 3],
+    signs: V3,
+}
+
+const MESHES: [Mesh; 3] = [
+    Mesh {
+        name: "worn",
+        package: [0x4a, 0x3c, 0xa6, 0xf1, 0x84, 0x09, 0x13, 0xfc],
+        length: 570101,
+        bounds: 1041,
+        positions: 154945,
+        half: 50.0,
+        anchor: [1.0, 0.0, 0.0],
+        axes: [1, 2, 0],
+        signs: [1.0, 1.0, -1.0],
+    },
+    Mesh {
+        name: "world",
+        package: [0xbf, 0x3e, 0xdc, 0xe7, 0x2b, 0xb0, 0x85, 0x59],
+        length: 569141,
+        bounds: 939,
+        positions: 153985,
+        half: 55.0,
+        anchor: [0.0, 0.0, -1.0],
+        axes: [0, 1, 2],
+        signs: [1.0, -1.0, 1.0],
+    },
+    Mesh {
+        name: "fp",
+        package: [0xaa, 0x89, 0x98, 0x66, 0x86, 0x02, 0x97, 0x42],
+        length: 570651,
+        bounds: 1071,
+        positions: 155495,
+        half: 50.0,
+        anchor: [0.0; 3],
+        axes: [2, 1, 0],
+        signs: [1.0, 1.0, 1.0],
+    },
+];
+
+fn odd_mesh() -> Error {
+    err("The pillow model is not built as expected.")
+}
+fn odd_texture() -> Error {
+    err("The texture is not in the expected format (DXT1, 1024×1024).")
+}
+fn no_backup() -> Error {
+    err("There is no backup of the original mod. Please download and install the mod again.")
+}
+
+fn floats<const N: usize>(b: &[u8]) -> Vec<[f64; N]> {
+    let v: Vec<f64> = b.as_chunks().0.iter().map(|c| f32::from_le_bytes(*c) as f64).collect();
+    v.as_chunks().0.to_vec()
+}
+
+impl Mesh {
+    fn get(name: &str) -> Option<&'static Mesh> {
+        MESHES.iter().find(|m| m.name == name)
+    }
+    fn local(&self, v: V3) -> V3 {
+        std::array::from_fn(|k| v[self.axes[k]] * self.signs[k])
+    }
+    fn world(&self, v: V3) -> V3 {
+        let mut out = [0.0; 3];
+        for k in 0..3 {
+            out[self.axes[k]] = v[k] * self.signs[k];
+        }
+        out
+    }
+    fn read_bounds(&self, data: &[u8]) -> Result<[f64; 7]> {
+        let raw = data.get(self.bounds..self.bounds + 56).ok_or_else(odd_mesh)?;
+        let b: [f64; 7] = std::array::from_fn(|k| f64::from_le_bytes(std::array::from_fn(|i| raw[8 * k + i])));
+        let scale = b[3].max(b[4]).max(b[5]) / self.half;
+        if b.iter().all(|v| v.is_finite()) && scale > 0.5 * 0.99 && scale < 2.0 * 1.01 { Ok(b) } else { Err(odd_mesh()) }
+    }
+    /// Where a buffer starts, after checking the stride and count written in front of it.
+    fn buffer(&self, data: &[u8], offset: isize, stride: usize, count: usize) -> Result<std::ops::Range<usize>> {
+        let at = self.positions.checked_add_signed(offset).ok_or_else(odd_mesh)?;
+        let head = [(stride as u32).to_le_bytes(), (count as u32).to_le_bytes()].concat();
+        let range = at..at + stride * count;
+        if data.get(at - 8..at) != Some(&head[..]) || range.end > data.len() {
+            return Err(odd_mesh());
+        }
+        Ok(range)
+    }
+    fn parse(&self, data: &[u8]) -> Result<Parts> {
+        let b = self.read_bounds(data)?;
+        let positions = self.buffer(data, 16, 12, VERTICES)?;
+        let basis = self.buffer(data, TANGENTS, 16, VERTICES)?;
+        let points = floats::<3>(&data[positions.clone()]);
+        let (lo, hi) = bounds(&points);
+        if (0..3).any(|k| (lo[k] - (b[k] - b[k + 3])).abs() > 0.01 || (hi[k] - (b[k] + b[k + 3])).abs() > 0.01) {
+            return Err(odd_mesh());
+        }
+        // Each point holds a tangent and a normal as four 16-bit numbers.
+        let frame = [0, 8].map(|o| {
+            let one = |p: &[u8]| {
+                self.local(std::array::from_fn(|k| i16::from_le_bytes([p[o + 2 * k], p[o + 2 * k + 1]]) as f64 / 32767.0))
+            };
+            data[basis.clone()].chunks_exact(16).map(one).collect()
+        });
+        let uv = floats::<4>(&data[self.buffer(data, UVS, 8, 2 * VERTICES)?]).iter().map(|v| [v[0], v[1]]).collect();
+        let index: Vec<usize> = data[self.buffer(data, TRIANGLES, 2, INDICES)?]
+            .chunks_exact(2)
+            .map(|i| u16::from_le_bytes([i[0], i[1]]) as usize)
+            .collect();
+        if index.iter().any(|i| *i >= VERTICES) {
+            return Err(odd_mesh());
+        }
+        let points = points.iter().map(|p| self.local(std::array::from_fn(|k| p[k] - b[k]))).collect();
+        Ok(Parts { bounds: b, positions, basis, points, frame: frame.into(), uv, triangles: index.as_chunks().0.to_vec() })
+    }
+
+    /// Starts from the original every time, so repeated changes do not add up errors.
+    fn change(&self, original: &[u8], scale: f64, shape: Shape, rigid: bool) -> Result<Vec<u8>> {
+        let mut data = original.to_vec();
+        let p = self.parse(&data)?;
+        let mut b = p.bounds;
+        let (new, frame) = deform(&p.points, p.frame, &p.uv, &p.triangles, shape);
+        let new: Vec<V3> = new.iter().map(|v| self.world(*v).map(|x| x * scale)).collect();
+        let (lo, hi) = bounds(&new);
+        for k in 0..3 {
+            let (centre, half) = ((lo[k] + hi[k]) / 2.0, (hi[k] - lo[k]) / 2.0);
+            let target = b[k] + (b[k + 3] - half) * self.anchor[k];
+            for (v, out) in new.iter().zip(data[p.positions.clone()].chunks_exact_mut(12)) {
+                out[4 * k..4 * k + 4].copy_from_slice(&((v[k] - centre + target) as f32).to_le_bytes());
+            }
+            b[k] = target;
+            b[k + 3] = half;
+        }
+        b[6] = (b[3] * b[3] + b[4] * b[4] + b[5] * b[5]).sqrt();
+        if shape != Shape::default() {
+            for (o, vectors) in [0, 8].into_iter().zip(&frame) {
+                for (v, out) in vectors.iter().zip(data[p.basis.clone()].chunks_exact_mut(16)) {
+                    for (k, x) in self.world(unit(*v, 1e-9)).into_iter().enumerate() {
+                        let x = (x * 32767.0).round_ties_even().clamp(-32767.0, 32767.0) as i16;
+                        out[o + 2 * k..o + 2 * k + 2].copy_from_slice(&x.to_le_bytes());
+                    }
+                }
+            }
+        }
+        if rigid {
+            // Every point follows the middle bone, so the ends cannot swing on their own.
+            let range = self.buffer(&data, WEIGHTS, 1, 8 * VERTICES)?;
+            let before = &data[..self.positions - TRIANGLES.unsigned_abs()];
+            let known = find(before, &BONE_MAP, 0).is_some_and(|p| find(before, &BONE_MAP, p + 1).is_none());
+            if !known || data[range.clone()].chunks_exact(8).any(|w| w[4..].iter().map(|v| *v as u32).sum::<u32>() != 255) {
+                return Err(odd_mesh());
+            }
+            for w in data[range].chunks_exact_mut(8) {
+                w.copy_from_slice(&[ROOT_SLOT, 0, 0, 0, 255, 0, 0, 0]);
+            }
+        }
+        for (v, out) in b.iter().zip(data[self.bounds..self.bounds + 56].chunks_exact_mut(8)) {
+            out.copy_from_slice(&v.to_le_bytes());
+        }
+        Ok(data)
+    }
+}
+
+struct Parts {
+    bounds: [f64; 7],
+    positions: std::ops::Range<usize>,
+    basis: std::ops::Range<usize>,
+    points: Vec<V3>,
+    /// Tangents, then normals.
+    frame: Vec<Vec<V3>>,
+    uv: Vec<[f64; 2]>,
+    triangles: Vec<[usize; 3]>,
+}
+
+struct Container {
+    store: Store,
+    asset: usize,
+    bulk: usize,
+    meshes: Vec<(&'static Mesh, usize)>,
+    extra: Map<String, Value>,
+}
+
+impl Container {
+    fn load(base: &Path) -> Result<Container> {
+        Container::new(Store::load(base)?)
+    }
+
+    /// The pillow that comes with this tool.
+    fn built_in() -> Result<Container> {
+        let (toc, cas) = base::files()?;
+        Container::new(Store::new(toc, cas)?)
+    }
+
+    fn new(mut store: Store) -> Result<Container> {
+        let mut extra = Map::new();
+        if store.cas.ends_with(MARK) {
+            let end = store.cas.len() - MARK.len() - 4;
+            let size = store.cas[end..end + 4].iter().rev().fold(0, |v, b| v << 8 | *b as usize);
+            if let Some(start) = end.checked_sub(size) {
+                extra = serde_json::from_slice(&store.cas[start..end]).unwrap_or_default();
+                store.cas.truncate(start);
+            }
+        }
+        let chunk = |package: [u8; 8], kind: u8| {
+            let id = [&package[..], &[0, 0, 0, kind]].concat();
+            (0..store.count).find(|i| store.id(*i) == id)
+        };
+        let (Some(asset), Some(bulk)) = (chunk(TEXTURE, 1), chunk(TEXTURE, 2)) else {
+            return fail("This mod has no T_BodyPillow texture. Please choose the folder of the BodyPillowLoot mod.");
+        };
+        let meshes =
+            MESHES.iter().filter_map(|m| chunk(m.package, 1).filter(|i| store.span(*i).2 == m.length).map(|i| (m, i))).collect();
+        Ok(Container { store, asset, bulk, meshes, extra })
+    }
+
+    fn files(self) -> (Vec<u8>, Vec<u8>) {
+        let tail = Value::Object(self.extra).to_string().into_bytes();
+        let mut cas = self.store.cas;
+        cas.extend(&tail);
+        cas.extend((tail.len() as u32).to_le_bytes());
+        cas.extend(MARK);
+        (self.store.toc, cas)
+    }
+
+    fn chunks(&self) -> Vec<usize> {
+        [self.asset, self.bulk].into_iter().chain(self.meshes.iter().map(|m| m.1)).collect()
+    }
+
+    fn modified(&self) -> bool {
+        self.chunks().iter().any(|i| self.store.plain(*i))
+    }
+
+    /// Names the original this file came from. Does not depend on anything the tool changes.
+    fn identity(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(&self.store.toc[..self.store.blocks]);
+        let skip = self.chunks();
+        for i in (0..self.store.count).filter(|i| !skip.contains(i)) {
+            h.update(self.store.hash(i));
+        }
+        h.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Offset of the 64-pixel mip inside the asset.
+    fn inline_mips(asset: &[u8]) -> Result<usize> {
+        let dims: Vec<u8> = BULK_MIPS
+            .iter()
+            .enumerate()
+            .flat_map(|(n, s)| [*s as u32, *s as u32, 1, n as u32 + 1])
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let start = find(asset, b"PF_DXT1\0", 0).and_then(|p| find(asset, &dims, p)).ok_or_else(odd_texture)? + dims.len();
+        let mut q = start;
+        for s in INLINE_MIPS {
+            q += mip_bytes(s);
+            let want: Vec<u8> = [s as u32, s as u32, 1].into_iter().flat_map(u32::to_le_bytes).collect();
+            if asset.get(q..q + 12) != Some(&want[..]) {
+                return Err(odd_texture());
+            }
+            q += 16;
+        }
+        Ok(start)
+    }
+
+    fn image(&self) -> Result<Vec<u8>> {
+        Self::inline_mips(&self.store.read(self.asset, usize::MAX)?)?;
+        let data = self.store.read(self.bulk, mip_bytes(SIZE))?;
+        if data.len() < mip_bytes(SIZE) {
+            return Err(odd_texture());
+        }
+        Ok(bc1::decode(&data, SIZE, SIZE))
+    }
+
+    fn set_image(&mut self, rgb: &[u8]) -> Result<()> {
+        let mut asset = self.store.read(self.asset, usize::MAX)?;
+        let mut p = Self::inline_mips(&asset)?;
+        let mips = bc1::mip_chain(rgb, SIZE, &[&BULK_MIPS[..], &INLINE_MIPS[..]].concat());
+        let (bulk, inline) = mips.split_at(BULK_MIPS.len());
+        for m in inline {
+            asset[p..p + m.len()].copy_from_slice(m);
+            p += m.len() + 16;
+        }
+        self.store.write(self.bulk, &bulk.concat())?;
+        self.store.write(self.asset, &asset)
+    }
+
+    /// Current scale of each model the mod has.
+    fn scales(&self) -> Result<Vec<(&'static str, f64)>> {
+        self.meshes
+            .iter()
+            .map(|(m, i)| {
+                let b = m.read_bounds(&self.store.read(*i, m.bounds + 56)?)?;
+                let real = b[3].max(b[4]).max(b[5]) / m.half;
+                // Smoothing changes the length a little, so the saved number wins when it is close.
+                let note = self.extra.get("scales").and_then(|s| s.get(m.name)).and_then(Value::as_f64).unwrap_or(real);
+                let v = if (note - real).abs() < 0.02 { note } else { real };
+                Ok((m.name, (v * 1e4).round() / 1e4))
+            })
+            .collect()
+    }
+
+    fn shape(&self) -> Shape {
+        let d = Shape::default();
+        let get = |k: &str, d: f64| self.extra.get("shape").and_then(|s| s.get(k)).and_then(Value::as_f64).unwrap_or(d);
+        let s = Shape { width: get("width", d.width), thickness: get("thickness", d.thickness), flat: get("flat", d.flat) };
+        if s.valid() { s } else { d }
+    }
+
+    fn rigid(&self) -> bool {
+        self.extra.get("rigid") == Some(&Value::Bool(true))
+    }
+
+    fn reshape(&mut self, change: &Change, backup: impl Fn(&Container) -> Result<Container>) -> Result<()> {
+        let (now, old, bent) = (self.scales()?, self.shape(), self.rigid());
+        if change.scales.iter().any(|(k, _)| !now.iter().any(|n| n.0 == k)) {
+            return fail("This mod has no pillow model that can be resized.");
+        }
+        let (shape, rigid) = (change.shape.unwrap_or(old), change.rigid.unwrap_or(bent));
+        let mut original = None;
+        for (name, current) in now {
+            let scale = change.scales.iter().find(|s| s.0 == name).map_or(current, |s| s.1);
+            let thrown = name == "world"; // only the pillow in the world bends
+            if (current - scale).abs() < 1e-3 && shape == old && !(thrown && rigid != bent) {
+                continue;
+            }
+            let (Some(m), Some(i)) = (Mesh::get(name), self.meshes.iter().find(|m| m.0.name == name).map(|m| m.1)) else { continue };
+            let source = if self.store.plain(i) {
+                if original.is_none() {
+                    original = Some(backup(self)?);
+                }
+                match &original {
+                    Some(o) => o.store.read(i, usize::MAX)?,
+                    None => return Err(no_backup()),
+                }
+            } else {
+                self.store.read(i, usize::MAX)?
+            };
+            self.store.write(i, &m.change(&source, scale, shape, rigid && thrown)?)?;
+            let scales = self.extra.entry("scales").or_insert_with(|| json!({}));
+            if !scales.is_object() {
+                *scales = json!({});
+            }
+            scales[name] = json!(scale);
+        }
+        self.extra.insert("shape".into(), shape_json(shape));
+        self.extra.insert("rigid".into(), json!(rigid));
+        Ok(())
+    }
+
+    /// Plain picture and the starting shape, on an unchanged pillow.
+    fn make_plain(&mut self, backup: impl Fn(&Container) -> Result<Container>) -> Result<()> {
+        self.set_image(&PLAIN.repeat(SIZE * SIZE))?;
+        self.extra = Map::from_iter([("image".to_string(), json!("plain"))]);
+        self.reshape(&Change { shape: Some(Shape::START), ..Change::default() }, backup)
+    }
+
+    /// Distance that puts a flipped pillow back at the same height.
+    fn thickness(&self) -> Result<f64> {
+        let (m, i) = self.meshes.iter().find(|(m, _)| m.name == "world").ok_or_else(odd_mesh)?;
+        Ok(2.0 * m.read_bounds(&self.store.read(*i, m.bounds + 56)?)?[2])
+    }
+}
+
+/// The files of a new pillow mod.
+pub fn new_files() -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut c = Container::built_in()?;
+    c.make_plain(|_| Container::built_in())?;
+    Ok(c.files())
+}
+
+fn mip_bytes(size: usize) -> usize {
+    (size / 4).max(1).pow(2) * 8
+}
+
+fn shape_json(s: Shape) -> Value {
+    json!({ "width": s.width, "thickness": s.thickness, "flat": s.flat })
+}
+
+/// What to change. `None` keeps the current value.
+#[derive(Default)]
+pub struct Change<'a> {
+    pub image: Option<&'a [u8]>,
+    pub scales: Vec<(String, f64)>,
+    pub shape: Option<Shape>,
+    pub rigid: Option<bool>,
+    pub random: Option<bool>,
+}
+
+pub struct Mod {
+    folder: PathBuf,
+    backups: PathBuf,
+    bases: Vec<PathBuf>,
+}
+
+fn bases(folder: &Path) -> Vec<PathBuf> {
+    PLATFORMS.iter().map(|p| folder.join("Content/Paks").join(p).join(FILE)).filter(|p| p.is_file()).collect()
+}
+
+/// The mod's own folder, when `folder` is that folder or one above it.
+pub fn locate(folder: &Path) -> Option<PathBuf> {
+    if !bases(folder).is_empty() {
+        return Some(folder.to_path_buf());
+    }
+    walk(folder, 7, &|p| p.file_name().is_some_and(|n| n == FILE))
+        .iter()
+        .filter_map(|p| p.ancestors().nth(4))
+        .find(|p| !bases(p).is_empty())
+        .map(Path::to_path_buf)
+}
+
+impl Mod {
+    pub fn open(folder: &Path, backups: &Path) -> Result<Mod> {
+        let bases = bases(folder);
+        if bases.is_empty() {
+            return fail("The BodyPillowLoot mod was not found in this folder.");
+        }
+        Ok(Mod { folder: folder.to_path_buf(), backups: backups.to_path_buf(), bases })
+    }
+
+    fn backup(&self, c: &Container) -> PathBuf {
+        self.backups.join(c.identity()).join(FILE)
+    }
+
+    fn preserve(&self, c: &Container) -> Result<()> {
+        if c.modified() { Ok(()) } else { keep(&self.backup(c), &c.store) }
+    }
+
+    fn original(&self, c: &Container) -> Result<Container> {
+        let path = self.backup(c);
+        if path.is_file() {
+            return Container::load(&path);
+        }
+        // Our own pillow needs no backup.
+        let own = Container::built_in()?;
+        if own.identity() == c.identity() { Ok(own) } else { Err(no_backup()) }
+    }
+
+    pub fn state(&self) -> Result<Value> {
+        let all = self.bases.iter().map(|b| Container::load(b)).collect::<Result<Vec<_>>>()?;
+        let first = &all[0];
+        let random = flip::installed(&self.folder);
+        let mut plain = random != Some(true);
+        let mut can_reset = true;
+        for c in &all {
+            plain &= c.extra.get("image").is_some_and(|v| v == "plain") && c.shape() == Shape::START && !c.rigid();
+            plain &= c.scales()?.iter().all(|s| s.1 == 1.0);
+            can_reset &= !c.modified() || self.original(c).is_ok();
+        }
+        let scales: Map<String, Value> = first.scales()?.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+        Ok(json!({
+            "folder": self.folder.display().to_string(),
+            "isDefault": plain,
+            "rigid": first.rigid(),
+            "random": random,
+            "scales": scales,
+            "shape": shape_json(first.shape()),
+            "canReset": can_reset,
+            "loader": base::loader(&self.folder),
+        }))
+    }
+
+    pub fn image(&self) -> Result<Vec<u8>> {
+        Container::load(&self.bases[0])?.image()
+    }
+
+    /// The preview model, taken from the user's own copy of the mod: counts, then position,
+    /// normal and UV per point, then the triangle list.
+    pub fn preview(&self, shape: Shape) -> Result<Vec<u8>> {
+        let mut c = Container::load(&self.bases[0])?;
+        let &(m, i) = c.meshes.first().ok_or_else(odd_mesh)?;
+        if c.store.plain(i) {
+            c = self.original(&c)?;
+        }
+        let i = c.meshes.iter().find(|x| x.0.name == m.name).ok_or_else(odd_mesh)?.1;
+        let p = m.parse(&c.store.read(i, usize::MAX)?)?;
+        let points: Vec<V3> = p.points.iter().map(|v| v.map(|x| x / m.half)).collect();
+        let (points, normals) = deform(&points, p.frame[1..].to_vec(), &p.uv, &p.triangles, shape);
+        let mut out = [(VERTICES as u32).to_le_bytes(), (INDICES as u32).to_le_bytes()].concat();
+        for k in 0..VERTICES {
+            for v in points[k].iter().chain(&normals[0][k]).chain(&p.uv[k]) {
+                out.extend((*v as f32).to_le_bytes());
+            }
+        }
+        out.extend(p.triangles.iter().flatten().flat_map(|i| (*i as u16).to_le_bytes()));
+        Ok(out)
+    }
+
+    pub fn apply(&self, change: &Change) -> Result<()> {
+        if change.scales.iter().any(|s| !(0.5..=2.0).contains(&s.1)) {
+            return fail("The pillow size must be between 50% and 200%.");
+        }
+        if change.shape.is_some_and(|s| !s.valid()) {
+            return fail("The pillow shape is out of range.");
+        }
+        let mut files = Vec::new();
+        for base in &self.bases {
+            let mut c = Container::load(base)?;
+            self.preserve(&c)?;
+            if let Some(rgb) = change.image {
+                c.set_image(rgb)?;
+                c.extra.remove("image");
+            }
+            c.reshape(change, |c| self.original(c))?;
+            let (toc, cas) = c.files();
+            files.extend(pair(base, toc, cas));
+        }
+        let random = change.random.or(flip::installed(&self.folder)).unwrap_or(false);
+        if random {
+            flip::check(&self.folder)?;
+        }
+        commit(&files)?;
+        if random {
+            // The thickness may have changed, so the script is written again every time.
+            flip::install(&self.folder, Container::load(&self.bases[0])?.thickness()?)
+        } else {
+            flip::remove(&self.folder)
+        }
+    }
+
+    /// Plain picture, starting shape, original size. Starts from the backup, so nothing older is left.
+    pub fn reset(&self) -> Result<()> {
+        let mut files = Vec::new();
+        for base in &self.bases {
+            let mut c = Container::load(base)?;
+            self.preserve(&c)?;
+            if c.modified() {
+                c = self.original(&c)?;
+            }
+            c.make_plain(|c| self.original(c))?;
+            let (toc, cas) = c.files();
+            files.extend(pair(base, toc, cas));
+        }
+        commit(&files)?;
+        flip::remove(&self.folder)
+    }
+}

@@ -1,0 +1,41 @@
+[package]
+name = "pd3-skin-studio"
+version = "1.0.0"
+edition = "2024"
+description = "Put your own pictures on the PAYDAY 3 body pillow loot bag and phone screen"
+license = "MIT"
+publish = false
+
+[lib]
+name = "studio"
+
+[[bin]]
+name = "PD3SkinStudio"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = "1"
+cityhasher = "0.1"
+blake3 = "1.8"
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+rayon = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha1 = "0.10"
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.15", default-features = false }
+tao = "0.38"
+winreg = "0.55"
+wry = "0.58"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+oozextract = "0.5" # only a cross-check in tests, never part of the released exe
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
