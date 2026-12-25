@@ -46,8 +46,6 @@ Windows may warn about an unknown publisher, because the program is not signed.
 - To remove the pillow, delete `PAYDAY3\Mods\BodyPillowLoot`. If you used the random side option, choose **Reset** first.
 
 ## Credits
-- Pillow model: the author of BodyPillowLoot, used with permission
-- Animated phone Master belongs to its author and is not included.
 - Most of the program and the sample pictures were made with AI (Claude).
 
 This is an unofficial fan tool. It is not connected to Starbreeze or PAYDAY 3.
