@@ -5,8 +5,8 @@ let live = null, screens = {}, saved = {}, active = "1", speed = 1, frames = 12,
 
 /* ---------- drawing ---------- */
 const now = () => Math.floor(clock * frames) % frames;
-function paint(g, s, f, x = 0) {
-  const img = s.frames[Math.floor(f * s.frames.length / frames)]; // spread over all frames
+function paint(g, s, f, x = 0, total = frames) {
+  const img = s.frames[Math.floor(f * s.frames.length / total)]; // spread over all frames
   g.save();
   g.beginPath(); g.rect(x, 0, W, H); g.clip();
   g.fillStyle = s.bg; g.fillRect(x, 0, W, H);
@@ -46,11 +46,12 @@ const box = (s, cover) => {
   // scale at which the turned picture covers the screen / fits into it
   return cover ? Math.max((W * c + H * n) / w, (W * n + H * c) / h) : Math.min(W / (w * c + h * n), H / (w * n + h * c));
 };
-const changed = id => ready && ["frames", "x", "y", "scale", "rot", "flip", "bg"].some(k => screens[id][k] !== saved[id][k]);
+const differs = (now, was) => ["frames", "x", "y", "scale", "rot", "flip", "bg"].some(k => now[k] !== was[k]);
+const changed = id => ready && differs(screens[id], saved[id]);
 // source: the opened video or GIF; clip: the part of it that is used, in seconds
 const fresh = (frames, seconds = 0, source = null, clip = null) => ({ frames, seconds, source, clip, x: 0, y: 0, scale: 1, rot: 0, flip: false, bg: "#000000" });
 function edit(patch) { if (!ready || busy) return; Object.assign(screens[active], patch); sync(); }
-const dirty = () => IDS.some(changed) || speed !== savedAll.speed || frames !== savedAll.frames || gloss !== savedAll.gloss;
+const dirty = () => IDS.some(changed) || speed !== savedAll.speed || frames !== savedAll.frames || gloss !== savedAll.gloss || rearranged();
 function sync() {
   for (const b of document.querySelectorAll("button, input")) if (!b.closest("dialog")) b.disabled = busy || (!ready && !b.closest("header, #setup"));
   for (const b of document.querySelectorAll("[data-screen]")) {
@@ -74,6 +75,7 @@ function sync() {
     $("apply").disabled = busy || cutting() || !dirty();
     $("frames").value = frames; $("frames").disabled = $("toAll").disabled = busy || cutting(); $("gloss").checked = gloss;
     $("reset").disabled = busy || cutting() || !mod.canReset;
+    showSets();
   }
   $("folderName").textContent = mod.folder ? last(mod.folder) : "";
   $("folder").title = mod.folder || "Choose the mod folder";
@@ -83,19 +85,72 @@ function sync() {
   $("play").setAttribute("aria-pressed", playing); $("play").textContent = playing ? "Pause preview" : "Play preview";
   document.querySelectorAll("input[type=range]").forEach(r => r.style.setProperty("--p", (r.value - r.min) / (r.max - r.min) * 100 + "%"));
 }
-async function load(state) {
-  setup(state); live = null; for (const id of IDS) stop(id);
-  if (state.missing) { mod = state; ready = false; return; }
-  const data = await api("sheet"), counts = new Uint8Array(data, 0, IDS.length), sheet = await createImageBitmap(new Blob([new Uint8Array(data, IDS.length)]));
+
+/* ---------- picture sets ---------- */
+// The set being edited is in the variables at the top, the others wait here. from: its number in the mod, or null.
+let sets = [], current = 0, applied = 1;
+const copies = list => Object.fromEntries(IDS.map(id => [id, { ...list[id] }]));
+const stash = () => { if (sets[current]) Object.assign(sets[current], { screens, saved, speed, frames, gloss, savedAll }); };
+const edited = s => s.from === null || !!s.screens && (IDS.some(id => differs(s.screens[id], s.saved[id])) || ["speed", "frames", "gloss"].some(k => s[k] !== s.savedAll[k]));
+const rearranged = () => sets.length !== applied || sets.some((s, i) => s.from !== i || (i !== current && edited(s)));
+const several = () => mod.most > 1 && mod.ue4ss === true;
+function showSets() {
+  const box = $("setList");
+  if (box.children.length !== sets.length) box.replaceChildren(...sets.map(() => {
+    const b = document.createElement("button"), c = document.createElement("canvas"), n = document.createElement("span");
+    c.width = 84; c.height = 100; b.append(c, n); b.onclick = () => openSet([...box.children].indexOf(b)); return b;
+  }));
+  sets.forEach((s, i) => {
+    const b = box.children[i], g = b.firstElementChild.getContext("2d");
+    if (i === current) { s.icon ||= new OffscreenCanvas(W, H); paint(s.icon.getContext("2d"), screens[1], 0); }
+    g.clearRect(0, 0, 84, 100); if (s.icon) g.drawImage(s.icon, 0, 60, W, W * 100 / 84, 0, 0, 84, 100);
+    b.lastElementChild.textContent = i + 1; b.setAttribute("aria-label", `Set ${i + 1}`); b.setAttribute("aria-pressed", i === current);
+    b.disabled = busy || cutting();
+  });
+  $("addSet").disabled = busy || cutting() || !several() || sets.length >= mod.most;
+  $("addSet").title = several() && sets.length >= mod.most ? `Up to ${mod.most} sets` : "Add a picture set";
+  $("removeSet").disabled = busy || cutting() || sets.length < 2;
+  $("setHint").textContent = sets.length > 1 ? "The phone shows the next set each time you take it out, then starts again at set 1."
+    : several() ? "Press + to add another set. The phone then shows the next set each time you take it out."
+    : mod.most > 1 ? "More picture sets need UE4SS in the game folder." : "More picture sets need your own mod. Press My own mod below.";
+}
+async function read(s) { // gets the pictures of a set from the mod
+  const data = await api("sheet?n=" + s.from), counts = new Uint8Array(data, 0, IDS.length), sheet = await createImageBitmap(new Blob([new Uint8Array(data, IDS.length)]));
   smudge ||= await createImageBitmap(new Blob([await api("smudge")]));
-  let n = 0;
+  let n = 0; s.saved = {};
   for (let r = 0; r < IDS.length; r++) {
     const list = [];
     for (let f = 0; f < counts[r]; f++, n++) list.push(await createImageBitmap(sheet, n % SHEET * W, Math.floor(n / SHEET) * H, W, H));
-    saved[IDS[r]] = fresh(list); screens[IDS[r]] = { ...saved[IDS[r]] };
+    s.saved[IDS[r]] = fresh(list);
   }
-  sheet.close();
-  mod = state; ({ speed, frames, gloss } = state); savedAll = { speed, frames, gloss }; ready = true; tidy();
+  sheet.close(); s.screens = copies(s.saved);
+}
+async function enter(i) { // makes a set the one that is edited
+  const s = sets[i], old = sets[current];
+  if (!s.screens) await read(s);
+  stash();
+  // Pictures take much memory, and those in the mod can be read again.
+  if (old && old !== s && !edited(old) && !IDS.some(id => old.screens[id].source)) old.screens = old.saved = null;
+  current = i; ({ screens, saved, speed, frames, gloss, savedAll } = s);
+  for (const id of IDS) stop(id);
+  live = filmOf = null; clock = 0; ready = true; tidy();
+}
+const openSet = i => i === current ? undefined : task($("open"), "Reading…", () => enter(i));
+async function load(state) {
+  setup(state); live = null; for (const id of IDS) stop(id);
+  if (state.missing) { mod = state; ready = false; return; }
+  const list = state.sets.map((v, from) => ({ from, ...v, savedAll: { ...v } }));
+  await read(list[0]);
+  mod = state; sets = []; $("setList").replaceChildren(); sets = list; current = -1; applied = list.length;
+  await enter(0);
+  icons(list);
+}
+async function icons(list) { // small pictures of the sets that are not open
+  for (const s of list) {
+    if (s.icon || s === sets[current]) continue;
+    try { const img = await createImageBitmap(await api("thumb?n=" + s.from)); if (sets !== list) return; s.icon ||= new OffscreenCanvas(W, H); s.icon.getContext("2d").drawImage(img, 0, 0); } catch { return; }
+    if (!busy) sync();
+  }
 }
 
 /* ---------- reading pictures ---------- */
@@ -159,7 +214,7 @@ async function take(source, clip, wanted = () => true) {
 }
 const sources = new Set();
 function tidy() { // closes files no screen uses any more
-  const used = new Set(IDS.flatMap(id => [screens[id]?.source, saved[id]?.source]));
+  const used = new Set([{ screens, saved }, ...sets].flatMap(s => IDS.flatMap(id => [s.screens?.[id]?.source, s.saved?.[id]?.source])));
   for (const s of sources) if (!used.has(s)) { sources.delete(s); s.close(); }
 }
 async function put(file) {
@@ -371,18 +426,36 @@ addEventListener("dragover", e => e.preventDefault());
 addEventListener("drop", e => { e.preventDefault(); depth = 0; $("drop").className = ""; put(e.dataTransfer.files[0]); });
 addEventListener("paste", e => put([...e.clipboardData.files].find(f => f.type.startsWith("image/") || isVideo(f))));
 
+$("addSet").onclick = () => task($("addSet"), "+", async () => {
+  sets.push({ from: null, screens: copies(screens), saved: copies(screens), speed, frames, gloss, savedAll: { speed, frames, gloss } });
+  await enter(sets.length - 1); toast(`Set ${sets.length} added. It starts as a copy, so choose its pictures.`);
+});
+$("removeSet").onclick = () => task($("removeSet"), "Remove", async () => {
+  const n = current + 1, next = Math.min(current, sets.length - 2), left = sets.filter((_, i) => i !== current);
+  if (!left[next].screens) await read(left[next]);
+  sets.splice(current, 1); current = -1; await enter(next); toast(`Set ${n} removed. Apply to keep the change.`);
+});
+
+async function packed(s, ids, count) { // the pictures of a set, side by side
+  if (!ids.length) return "";
+  const total = ids.reduce((n, id) => n + count(id), 0), c = new OffscreenCanvas(SHEET * W, Math.ceil(total / SHEET) * H), g = c.getContext("2d");
+  let n = 0;
+  for (const id of ids) for (let f = 0; f < count(id); f++, n++) { g.setTransform(1, 0, 0, 1, 0, Math.floor(n / SHEET) * H); paint(g, s.screens[id], f, n % SHEET * W, s.frames); }
+  return c.convertToBlob();
+}
 $("apply").onclick = () => task($("apply"), "Applying…", async () => {
-  const ids = frames !== savedAll.frames ? IDS : IDS.filter(changed), count = id => screens[id].frames.length > 1 ? frames : 1;
-  let body = "";
-  if (ids.length) {
-    const total = ids.reduce((n, id) => n + count(id), 0), c = new OffscreenCanvas(SHEET * W, Math.ceil(total / SHEET) * H), g = c.getContext("2d");
-    let n = 0;
-    for (const id of ids) for (let f = 0; f < count(id); f++, n++) { g.setTransform(1, 0, 0, 1, 0, Math.floor(n / SHEET) * H); paint(g, screens[id], f, n % SHEET * W); }
-    body = await c.convertToBlob();
+  stash();
+  const list = []; let n = 0;
+  for (const s of sets) {
+    if (!edited(s)) { list.push("k" + s.from); continue; }
+    const ids = s.from === null || s.frames !== s.savedAll.frames ? IDS : IDS.filter(id => differs(s.screens[id], s.saved[id]));
+    const count = id => s.screens[id].frames.length > 1 ? s.frames : 1;
+    await api(`draft?draft=${n}&from=${s.from ?? "new"}&screens=${ids.map(id => id + ":" + count(id)).join()}&speed=${s.speed}&frames=${s.frames}&gloss=${+s.gloss}`, await packed(s, ids, count));
+    list.push("d" + n++);
   }
-  mod = await api(`apply?screens=${ids.map(id => id + ":" + count(id)).join()}&speed=${speed}&frames=${frames}&gloss=${+gloss}`, body);
-  for (const id of IDS) saved[id] = { ...screens[id] };
-  savedAll = { speed, frames, gloss }; tidy();
+  mod = await api("apply?sets=" + list.join(), "");
+  sets.forEach((s, i) => { s.from = i; if (s.screens) { s.saved = copies(s.screens); s.savedAll = { speed: s.speed, frames: s.frames, gloss: s.gloss }; } });
+  applied = sets.length; ({ saved, savedAll } = sets[current]); tidy();
   toast("Applied. Restart the game to see it.");
 });
 $("reset").onclick = () => {

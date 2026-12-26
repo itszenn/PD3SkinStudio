@@ -18,7 +18,7 @@ fn many_frames_survive() {
             let state = m.state().unwrap();
             assert_eq!((state["frames"].as_u64(), state["gloss"].as_bool()), (Some(frames as u64), Some(gloss)));
         }
-        let (counts, h, px) = m.sheet().unwrap();
+        let (counts, h, px) = m.sheet(0).unwrap();
         let (width, mut n) = (px.len() / h as usize / 3, 0);
         let across = width / CELL_W;
         for s in 0..4 {
@@ -26,7 +26,11 @@ fn many_frames_survive() {
                 let at = ((n / across * CELL_H + CELL_H / 2) * width + n % across * CELL_W + CELL_W / 2) * 3;
                 // Frames with the same picture may be stored once, so only full lists are compared.
                 if counts[s] as usize == frames {
-                    assert!((px[at] as i32 - value(s, k) as i32).abs() <= 8, "{frames} frames, screen {s}, frame {k}: {}", px[at]);
+                    assert!(
+                        (px[at] as i32 - value(s, k) as i32).abs() <= 8,
+                        "{frames} frames, screen {s}, frame {k}: {}",
+                        px[at]
+                    );
                 }
                 n += 1;
             }

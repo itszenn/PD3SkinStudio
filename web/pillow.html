@@ -38,6 +38,12 @@
     <button role="tab" id="tab-size" aria-selected="false">Shape</button>
   </div>
   <p class="hint warn" id="loader" hidden>PDML (PAYDAY 3 Mod Loader) was not found next to this mod. The game needs it to show the pillow.</p>
+  <div id="sets" role="group" aria-label="Picture sets">
+    <div id="setList"></div>
+    <button id="addSet" class="btn" aria-label="Add a picture set">+</button>
+    <button id="removeSet" class="btn">Remove</button>
+    <p class="hint" id="setHint"></p>
+  </div>
   <div class="work">
     <canvas id="crop" width="324" height="1024" tabindex="0" aria-label="Picture position. Drag or use the arrow keys to move, scroll to zoom."></canvas>
     <div class="tools">
@@ -65,8 +71,10 @@
     <label>Carried <output id="wornOut"></output><input id="worn" type="range" min="0.5" max="2" step="0.05"></label>
     <label>On the ground <output id="worldOut"></output><input id="world" type="range" min="0.5" max="2" step="0.05"></label>
     <label>First person <output id="fpOut"></output><input id="fp" type="range" min="0.5" max="2" step="0.05"></label>
+    <label class="switch">Keep it straight when carried <input id="rigidWorn" type="checkbox" role="switch"></label>
     <label class="switch">Keep it straight when thrown <input id="rigid" type="checkbox" role="switch"></label>
-    <label class="switch" id="randomRow">Random side up when thrown <input id="random" type="checkbox" role="switch"></label>
+    <label class="switch" id="randomWornRow">Front and back in turn when carried <input id="randomWorn" type="checkbox" role="switch"></label>
+    <label class="switch" id="randomRow">Front and back in turn when thrown <input id="random" type="checkbox" role="switch"></label>
     <button id="sizeReset" class="btn">Back to original shape</button>
     <p class="hint">Only the look changes; collision stays the same. A very large pillow can clip into bodies and walls.</p>
   </div>
@@ -82,7 +90,7 @@
 <div id="drop" aria-hidden="true"><span></span></div>
 <input id="file" type="file" accept="image/*" hidden>
 <dialog id="confirm">
-  <p>Go back to a plain pillow in the default shape and size? What is applied now will be lost.</p>
+  <p>Go back to one plain pillow in the default shape and size? All pictures applied now will be lost.</p>
   <form method="dialog"><button class="btn" value="no">Cancel</button><button class="btn primary" value="yes">Reset</button></form>
 </dialog>
 <script src="common.js"></script>

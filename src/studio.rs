@@ -1,9 +1,9 @@
 //! Answers the requests of the page: static files, and both editors under `/api`.
 use crate::base;
 use crate::error::{Error, Result, err, fail};
-use crate::phone::{self, CELL_H, CELL_W, SCREENS, SHEET};
+use crate::phone::{self, CELL_H, CELL_W, Draft, Pick, SCREENS, SHEET};
 use crate::phone_new;
-use crate::pillow::{self, Change, SIZE};
+use crate::pillow::{self, Change, Picture, SIZE};
 use crate::shape::Shape;
 use crate::steam;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -46,6 +46,8 @@ pub struct Studio {
     dialogs: Box<dyn Dialogs>,
     pillow: Option<PathBuf>,
     phone: Option<PathBuf>,
+    /// Edited phone sets on their way into the mod.
+    drafts: Vec<Draft>,
 }
 
 fn png(px: &[u8], w: usize, h: usize, colour: ExtendedColorType) -> Result<Vec<u8>> {
@@ -66,6 +68,22 @@ fn picture(body: &[u8]) -> Result<image::RgbImage> {
     Ok(r.decode().map_err(|_| bad_picture())?.into_rgb8())
 }
 
+/// `list` has an entry for each picture: `k2` keeps number 2, `n5000` is a new PNG with 5000 bytes in `body`.
+fn pillow_pictures(list: &str, mut body: &[u8]) -> Result<Vec<Picture>> {
+    list.split(',')
+        .map(|p| {
+            let number = |t: &str| t.parse::<usize>().map_err(|_| bad_picture());
+            if let Some(n) = p.strip_prefix('k') {
+                return Ok(Picture::Keep(number(n)?));
+            }
+            let size = number(p.strip_prefix('n').ok_or_else(bad_picture)?)?;
+            let (png, rest) = body.split_at_checked(size).ok_or_else(bad_picture)?;
+            body = rest;
+            Ok(Picture::New(pillow_picture(png)?))
+        })
+        .collect()
+}
+
 fn pillow_picture(body: &[u8]) -> Result<Vec<u8>> {
     let img = picture(body)?;
     if img.dimensions() != (SIZE as u32, SIZE as u32) { Err(bad_picture()) } else { Ok(img.into_raw()) }
@@ -75,6 +93,11 @@ fn pillow_picture(body: &[u8]) -> Result<Vec<u8>> {
 fn pairs(query: &str) -> Vec<(String, String)> {
     let plain = |s: &str| s.replace("%3A", ":").replace("%2C", ",");
     query.split('&').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.into(), plain(v))).collect()
+}
+
+/// Which picture set a request is about.
+fn set_number(query: &str) -> Result<usize> {
+    Ok(take(&mut numbers(query)?, "n").unwrap_or(0.0) as usize)
 }
 
 fn numbers(query: &str) -> Result<Vec<(String, f64)>> {
@@ -120,7 +143,7 @@ impl Studio {
         let saved = |k: &str| settings[k].as_str().map(PathBuf::from);
         let pillow = saved("pillow").filter(|p| pillow::locate(p).as_deref() == Some(p)).or_else(find_pillow);
         let phone = saved("phone").filter(|p| phone::locate(p).is_some()).or_else(find_phone);
-        Studio { data, settings, dialogs, pillow, phone }
+        Studio { data, settings, dialogs, pillow, phone, drafts: Vec::new() }
     }
 
     fn remember(&mut self, key: &str, value: &str) {
@@ -183,7 +206,10 @@ impl Studio {
             }
             (true, "pillow/folder" | "phone/folder") => self.choose(name.trim_end_matches("/folder")),
 
-            (false, "pillow/texture") => ok(PNG, png(&self.pillow()?.image()?, SIZE, SIZE, ExtendedColorType::Rgb8)?),
+            (false, "pillow/texture") => {
+                let n = take(&mut numbers(query)?, "n").unwrap_or(0.0) as usize;
+                ok(PNG, png(&self.pillow()?.image(n)?, SIZE, SIZE, ExtendedColorType::Rgb8)?)
+            }
             (false, "pillow/mesh") => {
                 let shape = take_shape(&mut numbers(query)?).unwrap_or_default();
                 if !shape.valid() {
@@ -192,11 +218,14 @@ impl Studio {
                 ok(BINARY, self.pillow()?.preview(shape)?)
             }
             (true, "pillow/apply") => {
-                let mut v = numbers(query)?;
-                let image = if body.is_empty() { None } else { Some(pillow_picture(body)?) };
-                let [rigid, random] = ["rigid", "random"].map(|k| take(&mut v, k).map(|x| x > 0.5));
+                let (list, rest): (Vec<_>, Vec<_>) = query.split('&').partition(|p| p.starts_with("pictures="));
+                let pictures = pairs(&list.join("&")).first().map(|p| pillow_pictures(&p.1, body)).transpose()?;
+                let mut v = numbers(&rest.join("&"))?;
+                let [rigid, worn, random, random_worn] =
+                    ["rigid", "rigidWorn", "random", "randomWorn"].map(|k| take(&mut v, k).map(|x| x > 0.5));
+                let stiff = [("world", rigid), ("worn", worn)].into_iter().filter_map(|(k, on)| Some((k, on?))).collect();
                 let shape = take_shape(&mut v);
-                self.pillow()?.apply(&Change { image: image.as_deref(), scales: v, shape, rigid, random })?;
+                self.pillow()?.apply(&Change { pictures, scales: v, shape, stiff, random, random_worn })?;
                 say(self.state("pillow"))
             }
             (true, "pillow/install") => {
@@ -216,15 +245,20 @@ impl Studio {
                 say(json!({ "saved": path.is_some() }))
             }
 
+            (false, "phone/thumb") => {
+                let px = self.phone()?.thumb(set_number(query)?)?;
+                ok(PNG, png(&px, CELL_W, CELL_H, ExtendedColorType::Rgb8)?)
+            }
             (false, "phone/sheet") => {
-                let (counts, h, px) = self.phone()?.sheet()?;
+                let (counts, h, px) = self.phone()?.sheet(set_number(query)?)?;
                 ok(BINARY, [&counts[..], &png(&px, SHEET * CELL_W, h, ExtendedColorType::Rgb8)?].concat())
             }
             (false, "phone/smudge") => {
                 let px: Vec<u8> = phone::smudge()?.into_iter().flat_map(|a| [255, 255, 255, a]).collect();
                 ok(PNG, png(&px, CELL_W, CELL_H, ExtendedColorType::Rgba8)?)
             }
-            (true, "phone/apply") => self.apply_phone(query, body),
+            (true, "phone/draft") => self.draft_phone(query, body),
+            (true, "phone/apply") => self.apply_phone(query),
             (true, "phone/reset") => {
                 self.phone()?.reset()?;
                 say(self.state("phone"))
@@ -233,7 +267,20 @@ impl Studio {
         }
     }
 
-    fn apply_phone(&mut self, query: &str, body: &[u8]) -> Result<Reply> {
+    /// Puts the sets into the mod: `k0,d0,d1` keeps the first one and adds two drafts.
+    fn apply_phone(&mut self, query: &str) -> Result<Reply> {
+        let drafts = std::mem::take(&mut self.drafts);
+        let list = pairs(query).into_iter().find(|p| p.0 == "sets").map(|p| p.1).ok_or_else(bad_picture)?;
+        let pick = |t: &str| {
+            let n = t.get(1..).and_then(|n| n.parse().ok()).ok_or_else(bad_picture)?;
+            if t.starts_with('k') { Ok(Pick::Keep(n)) } else { Ok(Pick::Draft(n)) }
+        };
+        self.phone()?.commit(&list.split(',').map(pick).collect::<Result<Vec<_>>>()?, &drafts)?;
+        say(self.state("phone"))
+    }
+
+    /// Reads one edited set. Draft 0 starts a new list.
+    fn draft_phone(&mut self, query: &str, body: &[u8]) -> Result<Reply> {
         let q = pairs(query);
         let get = |k: &str| q.iter().find(|p| p.0 == k).map(|p| p.1.as_str()).ok_or_else(bad_picture);
         let speed = get("speed")?.parse().map_err(|_| bad_picture())?;
@@ -261,8 +308,14 @@ impl Studio {
                 *slot = Some(own);
             }
         }
-        self.phone()?.apply(&screens, speed, frames, gloss)?;
-        say(self.state("phone"))
+        let n: usize = get("draft")?.parse().map_err(|_| bad_picture())?;
+        self.drafts.truncate(n);
+        if self.drafts.len() != n {
+            return Err(bad_picture());
+        }
+        let draft = self.phone()?.draft(get("from")?.parse().ok(), &screens, speed, frames, gloss)?;
+        self.drafts.push(draft);
+        ok(JSON, b"{}".to_vec())
     }
 
     fn choose(&mut self, editor: &str) -> Result<Reply> {

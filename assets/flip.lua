@@ -1,4 +1,4 @@
--- PillowRandomFlip: turns a thrown pillow over half of the time.
+-- PillowRandomFlip: turns every second thrown pillow over, so front and back take turns. The first one shows the front.
 -- Installed and removed by PD3 Skin Studio. Your own edits are lost when you apply again.
 -- Only the visible mesh turns. Collision, position and network sync are not touched.
 
@@ -16,7 +16,7 @@ end
 
 local function try(fn)
     local ok, value = pcall(fn)
-    if ok then return value end
+    return ok and value or nil
 end
 
 local function name(object)
@@ -64,6 +64,7 @@ local function flip(mesh)
     mesh:K2_AddLocalOffset({ X = 0, Y = 0, Z = -depth }, false, {}, true)
 end
 
+local throws = 0
 local function handle(bag, left)
     ExecuteInGameThreadWithDelay(DELAY_MS, function()
         local ok, result = pcall(function()
@@ -73,9 +74,10 @@ local function handle(bag, left)
                 if left <= 1 then log("no pillow on " .. name(bag) .. ": " .. seen) end
                 return "wait"
             end
-            local back, before = math.random(2) == 2, pose(mesh)
+            throws = throws + 1
+            local back, before = throws % 2 == 0, pose(mesh)
             if back then flip(mesh) end
-            log(string.format("%s %s simulated=%s parent=%s | %s -> %s", back and "flipped" or "kept", asset(mesh),
+            log(string.format("throw %d %s %s simulated=%s parent=%s | %s -> %s", throws, back and "flipped" or "kept", asset(mesh),
                 tostring(try(function() return mesh:IsAnySimulatingPhysics() end)),
                 name(try(function() return mesh:GetAttachParent() end)), before, pose(mesh)))
             ExecuteInGameThreadWithDelay(1000, function()
@@ -91,6 +93,7 @@ local function handle(bag, left)
     end)
 end
 
-math.randomseed(os.time())
 NotifyOnNewObject("/Script/Starbreeze.SBZBagItem", function(bag) handle(bag, TRIES) end)
+-- Every heist starts with the front.
+pcall(function() RegisterInitGameStatePostHook(function() throws = 0 end) end)
 print("[PillowRandomFlip] loaded\n")

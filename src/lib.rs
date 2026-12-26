@@ -8,6 +8,7 @@ pub mod kraken;
 pub mod phone;
 pub mod phone_new;
 pub mod pillow;
+pub mod sets;
 pub mod shape;
 pub mod steam;
 pub mod studio;

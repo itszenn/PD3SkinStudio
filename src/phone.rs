@@ -1,8 +1,10 @@
 //! Animated phone screen mods: four screens, playback speed, frame count and the smudge effect.
 use crate::bc1;
 use crate::error::{Error, Result, err, fail};
+use crate::flip;
 use crate::iostore::{Store, commit, f32_at, find, has_ext, keep, packages, pair, u32_at, u64_at, walk};
 use crate::phone_new;
+use crate::zen::wide;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -27,6 +29,9 @@ pub const SHEET: usize = 32;
 const GLOSS: f32 = 3.0;
 const SAMPLE_SPEED: f32 = 0.5;
 const PARAMS: [&str; 6] = ["Columns", "Frames", "RefractionDepthBias", "ReplaySpeed", "Roughtness", "Rows"];
+
+/// Most picture sets in one mod. With 128 frames each takes 32 to 64 MB of graphics memory.
+pub const SETS: usize = 6;
 
 pub type Picture = Vec<u8>; // RGB8, CELL_W x CELL_H
 
@@ -92,13 +97,36 @@ fn put(b: &mut [u8], at: usize, v: &[u8]) {
 
 impl Container {
     fn load(base: &Path) -> Result<Container> {
-        Self::parsed(Store::load(base)?)
+        Self::parsed(Store::load(base)?, 0)
+    }
+
+    /// An empty set, to be filled.
+    fn blank(set: usize, sets: usize) -> Result<Container> {
+        let mut c = Self::empty()?;
+        (c.atlas, c.screen) = (phone_new::atlas(set), phone_new::screen(set, sets));
+        c.find_params()?;
+        c.parse()?;
+        Ok(c)
+    }
+
+    fn empty() -> Result<Container> {
+        let (toc, cas) = phone_new::files();
+        Self::parsed(Store::new(toc, cas)?, 0)
+    }
+
+    /// How many picture sets there are. Only mods made by this tool have more than one.
+    fn sets(store: &Store) -> usize {
+        let has = |path: &str| (0..store.count).any(|i| store.id(i)[..8] == wide(path).to_le_bytes());
+        if store.container == phone_new::id() {
+            (0..SETS).take_while(|n| has(&phone_new::paths(*n)[1])).count().max(1)
+        } else {
+            1
+        }
     }
 
     /// The mod made by this tool, with the sample pictures.
     fn sample() -> Result<Container> {
-        let (toc, cas) = phone_new::files();
-        let mut c = Self::parsed(Store::new(toc, cas)?)?;
+        let mut c = Self::empty()?;
         c.fill()?;
         Ok(c)
     }
@@ -113,9 +141,10 @@ impl Container {
         self.store.container == phone_new::id()
     }
 
-    fn parsed(store: Store) -> Result<Container> {
+    fn parsed(store: Store, set: usize) -> Result<Container> {
+        let [atlas, screen] = if set == 0 { [ATLAS, SCREEN] } else { phone_new::paths(set).map(|p| wide(&p).to_le_bytes()) };
         let chunk = |package: [u8; 8]| (0..store.count).rev().find(|i| store.id(*i)[..8] == package && store.id(*i)[11] == 1);
-        let (Some(atlas_id), Some(screen_id)) = (chunk(ATLAS), chunk(SCREEN)) else {
+        let (Some(atlas_id), Some(screen_id)) = (chunk(atlas), chunk(screen)) else {
             return fail("This phone screen mod is not supported.");
         };
         let (atlas, screen) = (store.read(atlas_id, usize::MAX)?, store.read(screen_id, usize::MAX)?);
@@ -231,6 +260,11 @@ impl Container {
             return fail("The playback speed is out of range.");
         }
         self.set_param("ReplaySpeed", value)
+    }
+
+    fn settings(&self) -> Value {
+        let speed = (self.param("ReplaySpeed") as f64 * 1000.0).round() / 1000.0;
+        json!({ "speed": speed, "frames": self.frames, "gloss": self.gloss() })
     }
 
     fn gloss(&self) -> bool {
@@ -415,6 +449,50 @@ pub fn install(game: &Path) -> Result<PathBuf> {
     phone_new::install(game, toc, cas)
 }
 
+/// A picture set on its own, ready to be put anywhere in the list.
+struct Set {
+    px: Vec<u8>,
+    layout: (usize, usize, usize),
+    format: Format,
+    speed: f32,
+}
+
+impl Set {
+    fn of(c: &Container) -> Result<Set> {
+        let layout = *LAYOUTS.iter().find(|l| l.0 == c.frames).ok_or_else(odd_image)?;
+        let px = c.atlas[c.start..c.atlas.len() - 28].to_vec();
+        Ok(Set { px, layout, format: c.format, speed: c.param("ReplaySpeed") })
+    }
+
+    /// Picture and settings files for one place in the list.
+    fn files(&self, set: usize, sets: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+        let mut c = Container::blank(set, sets)?;
+        let (frames, cols, rows) = self.layout;
+        c.replace(&self.px, cols, rows, self.format);
+        let gloss = if self.format == Format::Dxt5 { GLOSS } else { 0.0 };
+        for (k, v) in [("Columns", cols as f32), ("Rows", rows as f32), ("Frames", frames as f32), ("Roughtness", gloss)] {
+            c.set_param(k, v)?;
+        }
+        c.set_speed(self.speed)?;
+        c.parse()?;
+        Ok((c.atlas, c.screen))
+    }
+}
+
+/// A set that was edited but is not in the mod yet.
+pub struct Draft(Inner);
+enum Inner {
+    Own(Set),
+    /// A mod of someone else keeps its other files.
+    Other(Box<Container>),
+}
+
+/// One set of the finished mod: one it already has, or a draft.
+pub enum Pick {
+    Keep(usize),
+    Draft(usize),
+}
+
 pub struct Mod {
     base: PathBuf,
     backups: PathBuf,
@@ -445,10 +523,20 @@ impl Mod {
     }
 
     pub fn state(&self) -> Result<Value> {
-        let c = Container::load(&self.base)?;
+        let store = Store::load(&self.base)?;
+        let count = Container::sets(&store);
+        let c = Container::parsed(store, 0)?;
+        let mut sets = vec![c.settings()];
+        for n in 1..count {
+            sets.push(self.set(n)?.settings());
+        }
+        let folder = self.base.parent().unwrap_or(&self.base);
         Ok(json!({
-            "folder": self.base.parent().unwrap_or(&self.base).display().to_string(),
-            "speed": (c.param("ReplaySpeed") as f64 * 1000.0).round() / 1000.0,
+            "sets": sets,
+            "most": if c.own() { SETS } else { 1 },
+            "ue4ss": flip::ready(folder),
+            "folder": folder.display().to_string(),
+            "speed": c.settings()["speed"],
             "frames": c.frames,
             "gloss": c.gloss(),
             "own": c.own(),
@@ -457,8 +545,17 @@ impl Mod {
         }))
     }
 
-    pub fn sheet(&self) -> Result<([u8; SCREENS], usize, Vec<u8>)> {
-        Ok(Container::load(&self.base)?.sheet())
+    fn set(&self, n: usize) -> Result<Container> {
+        Container::parsed(Store::load(&self.base)?, n)
+    }
+
+    pub fn sheet(&self, set: usize) -> Result<([u8; SCREENS], usize, Vec<u8>)> {
+        Ok(self.set(set)?.sheet())
+    }
+
+    /// First frame of the start screen.
+    pub fn thumb(&self, set: usize) -> Result<Picture> {
+        Ok(bc1::decode(&self.set(set)?.cell(0, 0), CELL_W, CELL_H))
     }
 
     fn preserve(&self, c: &Container) -> Result<PathBuf> {
@@ -474,21 +571,76 @@ impl Mod {
         commit(&pair(&self.base, toc, cas))
     }
 
+    /// Changes the first set and keeps the others.
     pub fn apply(&self, screens: &[Option<Vec<Picture>>; SCREENS], speed: f32, frames: usize, gloss: bool) -> Result<()> {
-        let mut c = Container::load(&self.base)?;
-        self.preserve(&c)?;
+        let draft = self.draft(Some(0), screens, speed, frames, gloss)?;
+        let picks: Vec<_> = (0..self.count()?).map(|n| if n == 0 { Pick::Draft(0) } else { Pick::Keep(n) }).collect();
+        self.commit(&picks, &[draft])
+    }
+
+    fn count(&self) -> Result<usize> {
+        Ok(Container::sets(&Store::load(&self.base)?))
+    }
+
+    /// Edits a set of the mod, or makes a new one from four screens. Nothing is written.
+    pub fn draft(
+        &self,
+        from: Option<usize>,
+        screens: &[Option<Vec<Picture>>; SCREENS],
+        speed: f32,
+        frames: usize,
+        gloss: bool,
+    ) -> Result<Draft> {
+        let mut c = match from {
+            Some(n) => self.set(n)?,
+            None if screens.iter().all(Option::is_some) => Container::empty()?,
+            None => return fail("A new set needs all four screens."),
+        };
         if screens.iter().any(Option::is_some) || frames != c.frames || gloss != c.gloss() {
             c.build(screens, frames, gloss)?;
         }
         c.set_speed(speed)?;
-        self.save(&c)
+        Ok(Draft(if c.own() { Inner::Own(Set::of(&c)?) } else { Inner::Other(Box::new(c)) }))
+    }
+
+    /// Writes the mod with these sets, in this order.
+    pub fn commit(&self, picks: &[Pick], drafts: &[Draft]) -> Result<()> {
+        let draft = |n: usize| drafts.get(n).ok_or_else(odd_image);
+        let now = Container::load(&self.base)?;
+        if !now.own() {
+            let [Pick::Draft(n)] = picks else { return fail("Only your own phone mod can have several sets.") };
+            let Inner::Other(c) = &draft(*n)?.0 else { return Err(odd_image()) };
+            self.preserve(&now)?;
+            return self.save(c);
+        }
+        if picks.is_empty() || picks.len() > SETS {
+            return fail(format!("A phone mod can have 1 to {SETS} sets."));
+        }
+        let folder = self.base.parent().unwrap_or(&self.base);
+        if picks.len() > 1 && flip::ready(folder) != Some(true) {
+            return fail("UE4SS was not found in the game folder, so only one set can be shown.");
+        }
+        let mut files = Vec::new();
+        for (n, pick) in picks.iter().enumerate() {
+            files.push(match pick {
+                Pick::Keep(k) => Set::of(&self.set(*k)?)?.files(n, picks.len())?,
+                Pick::Draft(k) => match &draft(*k)?.0 {
+                    Inner::Own(set) => set.files(n, picks.len())?,
+                    Inner::Other(_) => return Err(odd_image()),
+                },
+            });
+        }
+        let (toc, cas) = phone_new::pack(files);
+        commit(&pair(&self.base, toc, cas))?;
+        if picks.len() > 1 { flip::install_phone(folder) } else { flip::remove_phone(folder) }
     }
 
     /// Puts the built-in sample into the original file.
     pub fn reset(&self) -> Result<()> {
         let now = Container::load(&self.base)?;
         if now.own() {
-            return self.save(&Container::sample()?);
+            self.save(&Container::sample()?)?;
+            return flip::remove_phone(self.base.parent().unwrap_or(&self.base));
         }
         let from = self.preserve(&now)?;
         if !from.is_file() {

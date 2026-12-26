@@ -1,5 +1,9 @@
 //! The phone screen mod this tool makes: one picture atlas, and the settings that make the
 //! material of "Animated phone Master" play it.
+//!
+//! More picture sets are more pairs of the same kind. The settings of each set have those of the next set as
+//! their parent, and the last ones the material, so the game loads and keeps every set with the first one.
+//! A set gives a value for everything it can inherit, so the parent does not show.
 use crate::error::{Result, fail, write_failed};
 use crate::iostore::{commit, pair};
 use crate::zen::{Asset, Package, container, empty_pak, external, script, wide};
@@ -20,16 +24,27 @@ const FILE: &str = "PD3SkinStudioPhone_9_P";
 /// The smallest picture: 12 frames.
 const SIZE: [u32; 2] = [2048, 3072];
 
+/// Picture and settings of a set. A number at the end would be split from the name by the game, so it is a letter.
+pub fn paths(set: usize) -> [String; 2] {
+    let end = if set == 0 { String::new() } else { char::from(b'A' + set as u8).to_string() };
+    [ATLAS, SCREEN].map(|p| format!("{p}{end}"))
+}
+fn short(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or_default()
+}
+
 pub fn id() -> u64 {
     wide(FILE)
 }
 
-fn atlas() -> Vec<u8> {
+pub fn atlas(set: usize) -> Vec<u8> {
+    let [path, _] = paths(set);
+    let unique = if set == 0 { FILE.to_string() } else { format!("{FILE}{set}") };
     let pixels = SIZE[0] as usize * SIZE[1] as usize / 2;
     let size = SIZE.map(u32::to_le_bytes).concat();
     let mut d = vec![4, 4, 0x16, 3]; // which properties follow
     d.extend(&size);
-    d.extend(&blake3::hash(FILE.as_bytes()).as_bytes()[..16]); // id of the picture
+    d.extend(&blake3::hash(unique.as_bytes()).as_bytes()[..16]); // id of the picture
     d.extend([1, 0, 0, 0, 0, 5, 0, 5, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
     d.extend((pixels as u64 + 76).to_le_bytes());
     d.extend([0; 16]);
@@ -43,7 +58,7 @@ fn atlas() -> Vec<u8> {
     d.extend([1, 0, 0, 0]);
     d.extend([0; 12]);
     Package {
-        names: &["None", "PF_DXT1", "PGST_atlas", ATLAS],
+        names: &["None", "PF_DXT1", short(&path), &path],
         imports: &[script("/Script/Engine/Texture2D"), script("/Script/Engine"), script("/Script/Engine/Default__Texture2D")],
         class: 0,
         template: 2,
@@ -69,7 +84,9 @@ fn number(name: u8, value: f32, id: u128) -> Vec<u8> {
 }
 
 /// The ids are those of the settings inside the material.
-fn screen() -> Vec<u8> {
+pub fn screen(set: usize, sets: usize) -> Vec<u8> {
+    let [atlas, path] = paths(set);
+    let parent = parent(set, sets);
     let mut d = vec![0x0a, 2, 7, 2, 2, 2, 5, 2, 8, 3]; // which properties follow
     d.extend((!1u32).to_le_bytes()); // parent: the material
     d.extend(6u32.to_le_bytes());
@@ -88,17 +105,7 @@ fn screen() -> Vec<u8> {
     d.extend(0.3333f32.to_le_bytes()); // mask clip value, the default
     d.extend([1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 3, 0, 0, 0, 0]);
     Package {
-        names: &[
-            "Atlas",
-            "Columns",
-            "Frames",
-            "RefractionDepthBias",
-            "ReplaySpeed",
-            "Roughtness",
-            "Rows",
-            "MI_PlayerPhoneScreen",
-            SCREEN,
-        ],
+        names: &["Atlas", "Columns", "Frames", "RefractionDepthBias", "ReplaySpeed", "Roughtness", "Rows", short(&path), &path],
         imports: &[
             script("/Script/Engine/MaterialInstanceConstant"),
             external(1, 0),
@@ -112,18 +119,32 @@ fn screen() -> Vec<u8> {
         template: 2,
         flags: 11,
         needs: &[1, 6],
-        packages: &[ATLAS, MASTER],
-        objects: &["MM_AnimatedPhone", "PGST_atlas"],
+        packages: &[&atlas, &parent],
+        objects: &[short(&parent), short(&atlas)],
         bulk: None,
         cooked: 0x513,
     }
     .write(&d)
 }
 
+/// What the settings of a set are based on.
+fn parent(set: usize, sets: usize) -> String {
+    if set + 1 < sets { paths(set + 1)[1].clone() } else { MASTER.to_string() }
+}
+
 /// The mod with an empty picture.
 pub fn files() -> (Vec<u8>, Vec<u8>) {
-    let assets =
-        [Asset { path: ATLAS, uses: vec![], data: atlas() }, Asset { path: SCREEN, uses: vec![ATLAS, MASTER], data: screen() }];
+    pack(vec![(atlas(0), screen(0, 1))])
+}
+
+/// The mod with these pictures and settings, one pair for each set.
+pub fn pack(sets: Vec<(Vec<u8>, Vec<u8>)>) -> (Vec<u8>, Vec<u8>) {
+    let names: Vec<_> = (0..sets.len()).map(|n| (paths(n), parent(n, sets.len()))).collect();
+    let mut assets = Vec::new();
+    for (([atlas, screen], parent), (picture, settings)) in names.iter().zip(sets) {
+        assets.push(Asset { path: atlas, uses: vec![], data: picture });
+        assets.push(Asset { path: screen, uses: vec![atlas, parent], data: settings });
+    }
     container(id(), &assets)
 }
 

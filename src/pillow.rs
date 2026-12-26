@@ -2,7 +2,7 @@
 use crate::error::{Error, Result, err, fail};
 use crate::iostore::{Store, commit, find, keep, pair, walk};
 use crate::shape::{Shape, V3, bounds, deform, unit};
-use crate::{base, bc1, flip};
+use crate::{base, bc1, flip, sets};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -19,11 +19,14 @@ const TANGENTS: isize = 95802;
 const UVS: isize = 223490;
 const TRIANGLES: isize = -74184;
 const WEIGHTS: isize = 351204; // four bone slots and four weights per point
-const BONE_MAP: [u8; 10] = [3, 0, 0, 0, 1, 0, 2, 0, 0, 0];
-const ROOT_SLOT: u8 = 2;
+/// Width of front and back together in the picture.
+const SIDES: usize = 648;
+const ROOT_SLOT: u8 = 2; // of top, bottom and middle
 const BULK_MIPS: [usize; 4] = [1024, 512, 256, 128];
 const INLINE_MIPS: [usize; 7] = [64, 32, 16, 8, 4, 2, 1];
 /// Settings kept behind the .ucas data, where the game does not look.
+/// Models that can be made stiff, and where that is noted.
+const STIFF: [(&str, &str); 2] = [("world", "rigid"), ("worn", "rigidWorn")];
 const MARK: &[u8] = b"PillowSkinStudio";
 
 struct Mesh {
@@ -38,6 +41,8 @@ struct Mesh {
     half: f64,
     /// Which side stays in place per axis: -1 lowest, 0 centre, 1 highest.
     anchor: V3,
+    /// Bones the points follow, as stored in the model: top, bottom, middle. Only where it can be made stiff.
+    bones: Option<[u8; 3]>,
     /// Axes that hold width, length and thickness.
     axes: [usize; 3],
     signs: V3,
@@ -52,6 +57,7 @@ const MESHES: [Mesh; 3] = [
         positions: 154945,
         half: 50.0,
         anchor: [1.0, 0.0, 0.0],
+        bones: Some([6, 7, 5]),
         axes: [1, 2, 0],
         signs: [1.0, 1.0, -1.0],
     },
@@ -63,6 +69,7 @@ const MESHES: [Mesh; 3] = [
         positions: 153985,
         half: 55.0,
         anchor: [0.0, 0.0, -1.0],
+        bones: Some([1, 2, 0]),
         axes: [0, 1, 2],
         signs: [1.0, -1.0, 1.0],
     },
@@ -74,6 +81,7 @@ const MESHES: [Mesh; 3] = [
         positions: 155495,
         half: 50.0,
         anchor: [0.0; 3],
+        bones: None,
         axes: [2, 1, 0],
         signs: [1.0, 1.0, 1.0],
     },
@@ -184,7 +192,9 @@ impl Mesh {
             // Every point follows the middle bone, so the ends cannot swing on their own.
             let range = self.buffer(&data, WEIGHTS, 1, 8 * VERTICES)?;
             let before = &data[..self.positions - TRIANGLES.unsigned_abs()];
-            let known = find(before, &BONE_MAP, 0).is_some_and(|p| find(before, &BONE_MAP, p + 1).is_none());
+            let [top, bottom, middle] = self.bones.ok_or_else(odd_mesh)?;
+            let map = [3, 0, 0, 0, top, 0, bottom, 0, middle, 0];
+            let known = find(before, &map, 0).is_some_and(|p| find(before, &map, p + 1).is_none());
             if !known || data[range.clone()].chunks_exact(8).any(|w| w[4..].iter().map(|v| *v as u32).sum::<u32>() != 255) {
                 return Err(odd_mesh());
             }
@@ -215,7 +225,22 @@ struct Container {
     asset: usize,
     bulk: usize,
     meshes: Vec<(&'static Mesh, usize)>,
+    /// Pictures after the first one. They are not in `store` while the mod is open.
+    more: Vec<sets::Picture>,
+    /// The carried pillow can show either side. Those pictures are made anew when the mod is written.
+    turned: bool,
     extra: Map<String, Value>,
+}
+
+/// Exchanges front and back. They lie side by side, one of them upside down, so half a turn does it.
+fn exchange(rgb: &[u8]) -> Vec<u8> {
+    let mut out = rgb.to_vec();
+    for (row, from) in out.chunks_exact_mut(3 * SIZE).zip(rgb.chunks_exact(3 * SIZE).rev()) {
+        for (to, from) in row[..3 * SIDES].chunks_exact_mut(3).zip(from[..3 * SIDES].chunks_exact(3).rev()) {
+            to.copy_from_slice(from);
+        }
+    }
+    out
 }
 
 impl Container {
@@ -239,6 +264,13 @@ impl Container {
                 store.cas.truncate(start);
             }
         }
+        let mut more = Vec::new();
+        let turned = sets::turned(&store);
+        if turned || sets::count(&store) > 0 {
+            let (files, pictures) = sets::split(&store)?;
+            store = Store::new(files.0, files.1)?;
+            more = pictures;
+        }
         let chunk = |package: [u8; 8], kind: u8| {
             let id = [&package[..], &[0, 0, 0, kind]].concat();
             (0..store.count).find(|i| store.id(*i) == id)
@@ -248,16 +280,25 @@ impl Container {
         };
         let meshes =
             MESHES.iter().filter_map(|m| chunk(m.package, 1).filter(|i| store.span(*i).2 == m.length).map(|i| (m, i))).collect();
-        Ok(Container { store, asset, bulk, meshes, extra })
+        Ok(Container { store, asset, bulk, meshes, more, turned, extra })
     }
 
-    fn files(self) -> (Vec<u8>, Vec<u8>) {
+    fn files(self) -> Result<(Vec<u8>, Vec<u8>)> {
+        let sides = if self.turned {
+            (0..=self.more.len()).map(|n| self.encode(&exchange(&self.image(n)?))).collect::<Result<Vec<_>>>()?
+        } else {
+            vec![]
+        };
         let tail = Value::Object(self.extra).to_string().into_bytes();
-        let mut cas = self.store.cas;
+        let (toc, mut cas) = if self.more.is_empty() && !self.turned {
+            (self.store.toc, self.store.cas)
+        } else {
+            sets::add(&self.store, &self.more, &sides)?
+        };
         cas.extend(&tail);
         cas.extend((tail.len() as u32).to_le_bytes());
         cas.extend(MARK);
-        (self.store.toc, cas)
+        Ok((toc, cas))
     }
 
     fn chunks(&self) -> Vec<usize> {
@@ -270,6 +311,12 @@ impl Container {
 
     /// Names the original this file came from. Does not depend on anything the tool changes.
     fn identity(&self) -> String {
+        // Mods with several pictures are written anew, so they carry the name with them.
+        if let Some(origin) =
+            self.extra.get("origin").and_then(Value::as_str).filter(|o| o.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return origin.to_string();
+        }
         let mut h = Sha256::new();
         h.update(&self.store.toc[..self.store.blocks]);
         let skip = self.chunks();
@@ -300,16 +347,21 @@ impl Container {
         Ok(start)
     }
 
-    fn image(&self) -> Result<Vec<u8>> {
-        Self::inline_mips(&self.store.read(self.asset, usize::MAX)?)?;
-        let data = self.store.read(self.bulk, mip_bytes(SIZE))?;
-        if data.len() < mip_bytes(SIZE) {
-            return Err(odd_texture());
+    fn picture(&self, n: usize) -> Result<sets::Picture> {
+        match n.checked_sub(1) {
+            None => Ok((self.store.read(self.asset, usize::MAX)?, self.store.read(self.bulk, usize::MAX)?)),
+            Some(n) => self.more.get(n).cloned().ok_or_else(odd_texture),
         }
-        Ok(bc1::decode(&data, SIZE, SIZE))
     }
 
-    fn set_image(&mut self, rgb: &[u8]) -> Result<()> {
+    fn image(&self, n: usize) -> Result<Vec<u8>> {
+        let (asset, data) = self.picture(n)?;
+        Self::inline_mips(&asset)?;
+        let data = data.get(..mip_bytes(SIZE)).ok_or_else(odd_texture)?;
+        Ok(bc1::decode(data, SIZE, SIZE))
+    }
+
+    fn encode(&self, rgb: &[u8]) -> Result<sets::Picture> {
         let mut asset = self.store.read(self.asset, usize::MAX)?;
         let mut p = Self::inline_mips(&asset)?;
         let mips = bc1::mip_chain(rgb, SIZE, &[&BULK_MIPS[..], &INLINE_MIPS[..]].concat());
@@ -318,8 +370,40 @@ impl Container {
             asset[p..p + m.len()].copy_from_slice(m);
             p += m.len() + 16;
         }
-        self.store.write(self.bulk, &bulk.concat())?;
-        self.store.write(self.asset, &asset)
+        Ok((asset, bulk.concat()))
+    }
+
+    fn set_first(&mut self, (asset, bulk): &sets::Picture) -> Result<()> {
+        self.store.write(self.bulk, bulk)?;
+        self.store.write(self.asset, asset)
+    }
+
+    fn set_pictures(&mut self, list: &[Picture]) -> Result<()> {
+        let same = |(n, p): (usize, &Picture)| matches!(p, Picture::Keep(k) if *k == n);
+        if list.len() == 1 + self.more.len() && list.iter().enumerate().all(same) {
+            return Ok(());
+        }
+        let origin = self.identity();
+        let mut all = list
+            .iter()
+            .map(|p| match p {
+                Picture::Keep(n) => self.picture(*n),
+                Picture::New(rgb) => self.encode(rgb),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if all.is_empty() {
+            return fail("The pillow needs a picture.");
+        }
+        let more = all.split_off(1);
+        if !matches!(list[0], Picture::Keep(0)) {
+            self.set_first(&all[0])?;
+        }
+        if !more.is_empty() || !self.more.is_empty() {
+            self.extra.insert("origin".into(), json!(origin));
+        }
+        self.more = more;
+        self.extra.remove("image");
+        Ok(())
     }
 
     /// Current scale of each model the mod has.
@@ -344,36 +428,44 @@ impl Container {
         if s.valid() { s } else { d }
     }
 
-    fn rigid(&self) -> bool {
-        self.extra.get("rigid") == Some(&Value::Bool(true))
+    /// Whether a model keeps its shape: the thrown pillow, or the carried one.
+    fn stiff(&self, mesh: &str) -> bool {
+        STIFF.iter().any(|(name, key)| *name == mesh && self.extra.get(*key) == Some(&Value::Bool(true)))
     }
 
     fn reshape(&mut self, change: &Change, backup: impl Fn(&Container) -> Result<Container>) -> Result<()> {
-        let (now, old, bent) = (self.scales()?, self.shape(), self.rigid());
+        let (now, old) = (self.scales()?, self.shape());
         if change.scales.iter().any(|(k, _)| !now.iter().any(|n| n.0 == k)) {
             return fail("This mod has no pillow model that can be resized.");
         }
-        let (shape, rigid) = (change.shape.unwrap_or(old), change.rigid.unwrap_or(bent));
+        let shape = change.shape.unwrap_or(old);
         let mut original = None;
         for (name, current) in now {
             let scale = change.scales.iter().find(|s| s.0 == name).map_or(current, |s| s.1);
-            let thrown = name == "world"; // only the pillow in the world bends
-            if (current - scale).abs() < 1e-3 && shape == old && !(thrown && rigid != bent) {
+            let before = self.stiff(name);
+            let rigid = change.stiff.iter().find(|s| s.0 == name).map_or(before, |s| s.1);
+            if (current - scale).abs() < 1e-3 && shape == old && rigid == before {
                 continue;
             }
-            let (Some(m), Some(i)) = (Mesh::get(name), self.meshes.iter().find(|m| m.0.name == name).map(|m| m.1)) else { continue };
+            let (Some(m), Some(i)) = (Mesh::get(name), self.meshes.iter().find(|m| m.0.name == name).map(|m| m.1)) else {
+                continue;
+            };
             let source = if self.store.plain(i) {
                 if original.is_none() {
                     original = Some(backup(self)?);
                 }
                 match &original {
-                    Some(o) => o.store.read(i, usize::MAX)?,
+                    // The order of the files can differ.
+                    Some(o) => o.store.read(o.meshes.iter().find(|x| x.0.name == name).ok_or_else(odd_mesh)?.1, usize::MAX)?,
                     None => return Err(no_backup()),
                 }
             } else {
                 self.store.read(i, usize::MAX)?
             };
-            self.store.write(i, &m.change(&source, scale, shape, rigid && thrown)?)?;
+            self.store.write(i, &m.change(&source, scale, shape, rigid)?)?;
+            if let Some((_, key)) = STIFF.iter().find(|s| s.0 == name) {
+                self.extra.insert((*key).into(), json!(rigid));
+            }
             let scales = self.extra.entry("scales").or_insert_with(|| json!({}));
             if !scales.is_object() {
                 *scales = json!({});
@@ -381,13 +473,12 @@ impl Container {
             scales[name] = json!(scale);
         }
         self.extra.insert("shape".into(), shape_json(shape));
-        self.extra.insert("rigid".into(), json!(rigid));
         Ok(())
     }
 
     /// Plain picture and the starting shape, on an unchanged pillow.
     fn make_plain(&mut self, backup: impl Fn(&Container) -> Result<Container>) -> Result<()> {
-        self.set_image(&PLAIN.repeat(SIZE * SIZE))?;
+        self.set_first(&self.encode(&PLAIN.repeat(SIZE * SIZE))?)?;
         self.extra = Map::from_iter([("image".to_string(), json!("plain"))]);
         self.reshape(&Change { shape: Some(Shape::START), ..Change::default() }, backup)
     }
@@ -403,7 +494,7 @@ impl Container {
 pub fn new_files() -> Result<(Vec<u8>, Vec<u8>)> {
     let mut c = Container::built_in()?;
     c.make_plain(|_| Container::built_in())?;
-    Ok(c.files())
+    c.files()
 }
 
 fn mip_bytes(size: usize) -> usize {
@@ -414,14 +505,24 @@ fn shape_json(s: Shape) -> Value {
     json!({ "width": s.width, "thickness": s.thickness, "flat": s.flat })
 }
 
+/// A picture of the mod, by number, or a new one (RGB8, 1024x1024).
+pub enum Picture {
+    Keep(usize),
+    New(Vec<u8>),
+}
+
 /// What to change. `None` keeps the current value.
 #[derive(Default)]
-pub struct Change<'a> {
-    pub image: Option<&'a [u8]>,
+pub struct Change {
+    /// All pictures the mod gets. With more than one, new bags show them in turn.
+    pub pictures: Option<Vec<Picture>>,
     pub scales: Vec<(String, f64)>,
     pub shape: Option<Shape>,
-    pub rigid: Option<bool>,
+    /// Models that keep their shape, or bend again: "world" and "worn".
+    pub stiff: Vec<(&'static str, bool)>,
     pub random: Option<bool>,
+    /// Front and back of the carried pillow face out in turn.
+    pub random_worn: Option<bool>,
 }
 
 pub struct Mod {
@@ -480,7 +581,11 @@ impl Mod {
         let mut plain = random != Some(true);
         let mut can_reset = true;
         for c in &all {
-            plain &= c.extra.get("image").is_some_and(|v| v == "plain") && c.shape() == Shape::START && !c.rigid();
+            plain &= c.more.is_empty()
+                && !c.turned
+                && c.extra.get("image").is_some_and(|v| v == "plain")
+                && c.shape() == Shape::START
+                && !STIFF.iter().any(|s| c.stiff(s.0));
             plain &= c.scales()?.iter().all(|s| s.1 == 1.0);
             can_reset &= !c.modified() || self.original(c).is_ok();
         }
@@ -488,8 +593,12 @@ impl Mod {
         Ok(json!({
             "folder": self.folder.display().to_string(),
             "isDefault": plain,
-            "rigid": first.rigid(),
+            "rigid": first.stiff("world"),
+            "rigidWorn": first.stiff("worn"),
             "random": random,
+            "randomWorn": random.map(|_| first.turned),
+            "pictures": 1 + first.more.len(),
+            "most": 1 + sets::MAX,
             "scales": scales,
             "shape": shape_json(first.shape()),
             "canReset": can_reset,
@@ -497,8 +606,8 @@ impl Mod {
         }))
     }
 
-    pub fn image(&self) -> Result<Vec<u8>> {
-        Container::load(&self.bases[0])?.image()
+    pub fn image(&self, n: usize) -> Result<Vec<u8>> {
+        Container::load(&self.bases[0])?.image(n)
     }
 
     /// The preview model, taken from the user's own copy of the mod: counts, then position,
@@ -531,22 +640,33 @@ impl Mod {
             return fail("The pillow shape is out of range.");
         }
         let mut files = Vec::new();
+        let mut scripted = false; // a script has to choose the picture
         for base in &self.bases {
             let mut c = Container::load(base)?;
             self.preserve(&c)?;
-            if let Some(rgb) = change.image {
-                c.set_image(rgb)?;
-                c.extra.remove("image");
+            if let Some(list) = &change.pictures {
+                c.set_pictures(list)?;
             }
+            if let Some(turned) = change.random_worn.filter(|t| *t != c.turned) {
+                let origin = c.identity();
+                c.extra.insert("origin".into(), json!(origin));
+                c.turned = turned;
+            }
+            scripted |= c.turned || !c.more.is_empty();
             c.reshape(change, |c| self.original(c))?;
-            let (toc, cas) = c.files();
+            let (toc, cas) = c.files()?;
             files.extend(pair(base, toc, cas));
         }
         let random = change.random.or(flip::installed(&self.folder)).unwrap_or(false);
-        if random {
+        if random || scripted {
             flip::check(&self.folder)?;
         }
         commit(&files)?;
+        if scripted {
+            flip::install_pictures(&self.folder)?;
+        } else {
+            flip::remove_pictures(&self.folder)?;
+        }
         if random {
             // The thickness may have changed, so the script is written again every time.
             flip::install(&self.folder, Container::load(&self.bases[0])?.thickness()?)
@@ -565,10 +685,11 @@ impl Mod {
                 c = self.original(&c)?;
             }
             c.make_plain(|c| self.original(c))?;
-            let (toc, cas) = c.files();
+            let (toc, cas) = c.files()?;
             files.extend(pair(base, toc, cas));
         }
         commit(&files)?;
+        flip::remove_pictures(&self.folder)?;
         flip::remove(&self.folder)
     }
 }

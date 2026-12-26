@@ -14,7 +14,8 @@ use wry::http::{Method, Request, Response};
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
 const ORIGIN: &str = "http://studio.localhost/";
-const POLICY: &str = "default-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src blob:; connect-src 'self'; object-src 'none'";
+const POLICY: &str =
+    "default-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src blob:; connect-src 'self'; object-src 'none'";
 
 /// Work for the main thread, where dialogs have to run.
 type Job = Box<dyn FnOnce(&Window) + Send>;

@@ -35,6 +35,12 @@
 </section>
 
 <main class="glass" data-radius="34">
+  <div id="sets" role="group" aria-label="Picture sets">
+    <div id="setList"></div>
+    <button id="addSet" class="btn" aria-label="Add a picture set">+</button>
+    <button id="removeSet" class="btn">Remove</button>
+    <p class="hint" id="setHint"></p>
+  </div>
   <div class="tabs" role="tablist">
     <i id="thumb"></i>
     <button role="tab" data-screen="1">Start</button>
@@ -80,7 +86,7 @@
       <button id="play" class="btn" aria-pressed="true">Pause preview</button>
     </div>
     <hr>
-    <p class="hint">Speed 1.00 plays the whole loop once a second. The settings below are shared by all four screens.</p>
+    <p class="hint">Speed 1.00 plays the whole loop once a second. The settings below are shared by the four screens of this set.</p>
     <label>Speed <output id="speedOut"></output><input id="speed" type="range" min="0.1" max="6" step="0.01"></label>
     <button id="match" class="btn">Match the original speed</button>
     <label class="switch">Frames <select id="frames"><option>12</option><option>24</option><option>32</option><option>48</option><option>64</option><option>96</option><option>128</option></select></label>

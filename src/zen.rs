@@ -1,5 +1,6 @@
 //! Writes Unreal 5.5 files from scratch: cooked packages, the .utoc/.ucas pair that holds them,
 //! and the empty .pak the game needs next to it.
+use crate::iostore::{u32_at, u64_at};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 
@@ -99,6 +100,152 @@ impl Package<'_> {
         out.extend(data);
         out.extend(END);
         out
+    }
+}
+
+/// A package taken apart, to rename it or to let it use more packages.
+pub struct Open {
+    head: [u32; 13],
+    pub names: Vec<String>,
+    bulk: Vec<u64>,
+    pub objects: Vec<u64>,
+    pub imports: Vec<u64>,
+    exports: Vec<u8>,
+    bundles: Vec<u8>,
+    needs: Vec<u32>,
+    needed: Vec<u32>,
+    pub packages: Vec<String>,
+    pub data: Vec<u8>,
+}
+
+fn u32s(b: &[u8]) -> Vec<u32> {
+    b.as_chunks().0.iter().map(|x| u32::from_le_bytes(*x)).collect()
+}
+fn u64s(b: &[u8]) -> Vec<u64> {
+    b.as_chunks().0.iter().map(|x| u64::from_le_bytes(*x)).collect()
+}
+
+/// A list of names, and where it ends. Only plain text is supported.
+fn read_names(b: &[u8], at: usize) -> Option<(Vec<String>, usize)> {
+    let count = u32_at(b, at)? as usize;
+    if count == 0 {
+        return Some((vec![], at + 4));
+    }
+    let sizes = at + 16 + 8 * count;
+    let mut end = sizes + 2 * count;
+    let mut out = Vec::new();
+    for size in b.get(sizes..end)?.as_chunks::<2>().0 {
+        let size = u16::from_be_bytes(*size) as usize;
+        out.push(String::from_utf8(b.get(end..end + size)?.to_vec()).ok().filter(|t| t.is_ascii())?);
+        end += size;
+    }
+    Some((out, end))
+}
+
+impl Open {
+    /// `None` when writing it again would not give the same bytes.
+    pub fn read(b: &[u8]) -> Option<Open> {
+        let head: [u32; 13] = u32s(b.get(..52)?).try_into().ok()?;
+        let part = |k: usize| b.get(head[k] as usize..head.get(k + 1).map_or(head[1], |x| *x) as usize);
+        let (names, end) = read_names(b, 52)?;
+        let bulk = end + 8 + usize::try_from(u64_at(b, end)?).ok()?;
+        let out = Open {
+            names,
+            bulk: u64s(b.get(bulk + 8..head[6] as usize)?),
+            objects: u64s(part(6)?),
+            imports: u64s(part(7)?),
+            exports: part(8)?.to_vec(),
+            bundles: part(9)?.to_vec(),
+            needs: u32s(part(10)?),
+            needed: u32s(part(11)?),
+            packages: read_names(b, head[12] as usize)?.0,
+            data: b.get(head[1] as usize..)?.to_vec(),
+            head,
+        };
+        (out.needs.len() == 5 && out.exports.len() == 72 && out.write() == b).then_some(out)
+    }
+
+    pub fn write(&self) -> Vec<u8> {
+        let refs = |l: &[String]| names(&l.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut out = vec![0; 52];
+        out.extend(refs(&self.names));
+        let pad = (out.len() + 8).next_multiple_of(8) - out.len() - 8;
+        out.extend((pad as u64).to_le_bytes());
+        out.resize(out.len() + pad, 0);
+        out.extend((8 * self.bulk.len() as u64).to_le_bytes());
+        out.extend(longs(&self.bulk));
+        let mut head = self.head;
+        let parts = [
+            longs(&self.objects),
+            longs(&self.imports),
+            self.exports.clone(),
+            self.bundles.clone(),
+            ints(&self.needs),
+            ints(&self.needed),
+        ];
+        for (k, part) in parts.iter().enumerate() {
+            head[6 + k] = out.len() as u32;
+            out.extend(part);
+        }
+        head[12] = out.len() as u32;
+        out.extend(refs(&self.packages));
+        out.resize(out.len() + 4 * self.packages.len(), 0);
+        head[1] = out.len() as u32;
+        out[..52].copy_from_slice(&ints(&head));
+        out.extend(&self.data);
+        out
+    }
+
+    /// Gives the package and its object another name. Both keep their place in the list of names.
+    pub fn rename(&mut self, path: &str) {
+        let n = self.names.len();
+        let object = path.rsplit('/').next().unwrap_or_default();
+        self.names[n - 1] = path.to_string();
+        self.names[n - 2] = object.to_string();
+        self.exports[56..64].copy_from_slice(&wide(object).to_le_bytes());
+    }
+
+    /// Uses the object of another package. Returns the number that stands for it in `data`.
+    pub fn link(&mut self, path: &str) -> i32 {
+        self.imports.push(external(self.packages.len() as u64, self.objects.len() as u64));
+        self.packages.push(path.to_string());
+        self.objects.push(wide(path.rsplit('/').next().unwrap_or_default()));
+        let number = !(self.imports.len() as i32 - 1);
+        // Created before this one is filled.
+        self.needed.insert((self.needs[1] + self.needs[2] + self.needs[3]) as usize, number as u32);
+        self.needs[3] += 1;
+        number
+    }
+
+    /// Takes back the last `count` calls of `link`.
+    pub fn unlink(&mut self, count: usize) -> Option<()> {
+        let end = (self.needs[1] + self.needs[2] + self.needs[3]) as usize;
+        for list in [&mut self.objects, &mut self.imports] {
+            list.truncate(list.len().checked_sub(count)?);
+        }
+        self.packages.truncate(self.packages.len().checked_sub(count)?);
+        self.needs[3] = self.needs[3].checked_sub(count as u32)?;
+        self.needed.drain(end.checked_sub(count)?..end);
+        Some(())
+    }
+
+    /// Takes back `insert`.
+    pub fn cut(&mut self, at: usize, size: usize) {
+        self.data.drain(at..at + size);
+        let left = u64_at(&self.exports, 8).unwrap_or(0) - size as u64;
+        self.exports[8..16].copy_from_slice(&left.to_le_bytes());
+        for entry in self.bulk.chunks_mut(4).filter(|e| e[0] >= (at + size) as u64) {
+            entry[0] -= size as u64;
+        }
+    }
+
+    pub fn insert(&mut self, at: usize, bytes: &[u8]) {
+        self.data.splice(at..at, bytes.iter().copied());
+        let size = u64_at(&self.exports, 8).unwrap_or(0) + bytes.len() as u64;
+        self.exports[8..16].copy_from_slice(&size.to_le_bytes());
+        for entry in self.bulk.chunks_mut(4).filter(|e| e[0] >= at as u64) {
+            entry[0] += bytes.len() as u64;
+        }
     }
 }
 
@@ -205,18 +352,16 @@ fn directory(paths: &[(String, u32)]) -> Vec<u8> {
     out
 }
 
-pub struct Asset {
+pub struct Asset<'a> {
     /// Game path of the package.
-    pub path: &'static str,
+    pub path: &'a str,
     /// Packages it loads.
-    pub uses: Vec<&'static str>,
+    pub uses: Vec<&'a str>,
     pub data: Vec<u8>,
 }
 
 /// Tells the game which packages are inside and what each of them needs.
-fn contents(container: u64, assets: &[Asset]) -> Vec<u8> {
-    let mut list: Vec<(u64, Vec<u64>)> =
-        assets.iter().map(|a| (wide(a.path), a.uses.iter().map(|u| wide(u)).collect())).collect();
+pub fn contents(container: u64, mut list: Vec<(u64, Vec<u64>)>) -> Vec<u8> {
     list.sort();
     let mut out = [&b"nCoI"[..], &ints(&[4]), &longs(&[container])].concat();
     out.extend(ints(&[list.len() as u32]));
@@ -237,20 +382,34 @@ fn contents(container: u64, assets: &[Asset]) -> Vec<u8> {
 
 /// The .utoc and .ucas, uncompressed.
 pub fn container(id: u64, assets: &[Asset]) -> (Vec<u8>, Vec<u8>) {
-    let chunk = |id: u64, kind: u8| -> [u8; 12] {
-        std::array::from_fn(|i| {
-            if i < 8 {
-                id.to_le_bytes()[i]
-            } else if i == 11 {
-                kind
-            } else {
-                0
-            }
-        })
-    };
-    let own = contents(id, assets);
-    let mut all: Vec<([u8; 12], &[u8])> = assets.iter().map(|a| (chunk(wide(a.path), 1), &a.data[..])).collect();
+    let own = contents(id, assets.iter().map(|a| (wide(a.path), a.uses.iter().map(|u| wide(u)).collect())).collect());
+    let mut all: Vec<Chunk> = assets.iter().map(|a| (chunk(wide(a.path), 1), &a.data[..])).collect();
     all.push((chunk(id, 6), &own));
+    let files: Vec<_> = assets.iter().map(|a| (chunk(wide(a.path), 1), format!("{}.uasset", place(a.path)))).collect();
+    pack(id, &all, &files)
+}
+
+pub type Chunk<'a> = ([u8; 12], &'a [u8]);
+
+/// Kind 1 is a package, 2 its picture data, 6 the list of packages.
+pub fn chunk(id: u64, kind: u8) -> [u8; 12] {
+    let mut out = [0; 12];
+    out[..8].copy_from_slice(&id.to_le_bytes());
+    out[11] = kind;
+    out
+}
+
+/// Where the file of a package is, without its extension.
+pub fn place(path: &str) -> String {
+    match path.trim_start_matches('/').split_once('/') {
+        Some(("Game", rest)) => format!("PAYDAY3/Content/{rest}"),
+        Some((plugin, rest)) => format!("PAYDAY3/Mods/{plugin}/Content/{rest}"),
+        None => path.to_string(),
+    }
+}
+
+/// Uncompressed files with these chunks. `files` names the ones that tools should list.
+pub fn pack(id: u64, all: &[Chunk], files: &[([u8; 12], String)]) -> (Vec<u8>, Vec<u8>) {
     let ids: Vec<_> = all.iter().map(|c| c.0).collect();
     let (seeds, places) = arrange(&ids);
 
@@ -270,13 +429,8 @@ pub fn container(id: u64, assets: &[Asset]) -> (Vec<u8>, Vec<u8>) {
         metas.extend(&blake3::hash(data).as_bytes()[..20]);
         metas.extend([0; 4]);
     }
-    let paths: Vec<_> = assets
-        .iter()
-        .map(|a| {
-            let place = places.iter().position(|p| ids[*p] == chunk(wide(a.path), 1)).unwrap_or(0);
-            (format!("{}.uasset", a.path.replacen("/Game/", "PAYDAY3/Content/", 1)), place as u32)
-        })
-        .collect();
+    let paths: Vec<_> =
+        files.iter().map(|(id, path)| (path.clone(), places.iter().position(|p| ids[*p] == *id).unwrap_or(0) as u32)).collect();
     let dir = directory(&paths);
 
     let mut toc = b"-==--==--==--==-\x08\0\0\0".to_vec();

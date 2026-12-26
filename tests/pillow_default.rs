@@ -14,7 +14,9 @@ fn game(name: &str) -> PathBuf {
 fn files(folder: &Path) -> Vec<Vec<u8>> {
     ["Windows", "WinGDK"]
         .iter()
-        .flat_map(|p| ["ucas", "utoc"].map(|k| std::fs::read(folder.join(format!("Content/Paks/{p}/BodyPillowLoot_P.{k}"))).unwrap()))
+        .flat_map(|p| {
+            ["ucas", "utoc"].map(|k| std::fs::read(folder.join(format!("Content/Paks/{p}/BodyPillowLoot_P.{k}"))).unwrap())
+        })
         .collect()
 }
 

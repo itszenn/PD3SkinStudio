@@ -4,11 +4,14 @@ const NAMES = { front: "Front", back: "Back" }, TABS = ["front", "back", "size"]
 const PLAIN = { width: 1, thickness: 1, flat: 0 }, CLEAR = { width: 1.3, thickness: .7, flat: .5 };
 const LENGTH = { worn: 100, world: 110, fp: 100 }; // original length in cm
 const crop = $("crop").getContext("2d"), atlas = new OffscreenCanvas(1024, 1024), ag = atlas.getContext("2d");
-let faces = {}, saved = {}, active = "front", tab = "front", sizes = {}, shape = { ...PLAIN }, rigid = false, random = false, shown = "worn", dirty = false, pending = false, modState = {};
+// A set is a front and a back. `from` is its number in the mod, or null for a new one.
+let sets = [], current = 0, applied = 1;
+let faces = {}, saved = {}, active = "front", tab = "front", sizes = {}, shape = { ...PLAIN }, rigid = false, rigidWorn = false, random = false, randomWorn = false, shown = "worn", pending = false, modState = {};
 
 const widened = () => modState.shape && Math.abs(shape.width - modState.shape.width) > .001;
 const reshaped = () => Object.keys(shape).some(k => Math.abs(shape[k] - modState.shape[k]) > .001);
-const resized = () => reshaped() || rigid !== !!modState.rigid || random !== !!modState.random || Object.keys(sizes).some(k => Math.abs(sizes[k] - modState.scales[k]) > .001);
+const rearranged = () => sets.length !== applied || sets.some((s, i) => s.from !== i || s.dirty);
+const resized = () => reshaped() || rigid !== !!modState.rigid || rigidWorn !== !!modState.rigidWorn || random !== !!modState.random || randomWorn !== !!modState.randomWorn || Object.keys(sizes).some(k => Math.abs(sizes[k] - modState.scales[k]) > .001);
 
 /* ---------- drawing a side ---------- */
 // zoom 1 fills the side; x and y are in texture pixels.
@@ -57,7 +60,7 @@ function render() {
   pending = true;
   requestAnimationFrame(() => { pending = false;
     if (tab === "size") { const w = VW; VW = W; compose(); Pillow.texture(atlas, 1); VW = w; }
-    layout(); paint(crop, faces[active]); compose(); Pillow.texture(atlas); sync();
+    layout(); paint(crop, faces[active]); compose(); Pillow.texture(atlas); thumb(current); sync();
   });
 }
 function layout() { // gives the edit area the real proportions of the pillow
@@ -67,6 +70,36 @@ function layout() { // gives the edit area the real proportions of the pillow
   const h = Math.min(box.clientHeight, 640, 206 * H / w);
   c.style.height = h + "px"; c.style.width = h * w / H + "px";
 }
+/* ---------- picture sets ---------- */
+function thumb(i) {
+  const c = $("setList").children[i]?.firstElementChild;
+  if (!c) return;
+  const g = c.getContext("2d"), f = sets[i].faces.front, s = new OffscreenCanvas(Math.round(VW), H);
+  paint(s.getContext("2d"), f); g.imageSmoothingQuality = "high";
+  g.drawImage(s, 0, 0, s.width, s.width * c.height / c.width, 0, 0, c.width, c.height);
+}
+function listSets() {
+  $("setList").replaceChildren(...sets.map((s, i) => {
+    const b = document.createElement("button"), c = document.createElement("canvas"), n = document.createElement("span");
+    c.width = 84; c.height = 100; n.textContent = i + 1; b.append(c, n);
+    b.setAttribute("aria-label", `Set ${i + 1}`); b.setAttribute("aria-pressed", i === current); b.onclick = () => showSet(i);
+    return b;
+  }));
+  sets.forEach((s, i) => thumb(i));
+  $("setList").children[current]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+function showSet(i) {
+  current = i; ({ faces, saved } = sets[i]);
+  listSets(); select(tab);
+}
+const touch = () => { sets[current].dirty = true; };
+const remember = s => { s.saved.front = { ...s.faces.front }; s.saved.back = { ...s.faces.back }; s.dirty = false; };
+function plainSet() {
+  const face = () => { const c = new OffscreenCanvas(W, H), g = c.getContext("2d"); g.fillStyle = "#e8e3da"; g.fillRect(0, 0, W, H); return { ...makeFace(c), bg: "#e8e3da" }; };
+  const s = { faces: { front: face(), back: face() }, saved: {}, from: null };
+  remember(s); s.dirty = true; return s;
+}
+const canRandom = () => typeof modState.random === "boolean"; // UE4SS is there
 addEventListener("resize", () => { if (faces.front) render(); });
 let wallTimer;
 function wall() { // the backdrop is made from the side being edited
@@ -85,7 +118,7 @@ function sync() {
   const f = faces[active], ok = !!f;
   for (const b of document.querySelectorAll("button, input")) if (b.id !== "file" && !b.closest("dialog")) b.disabled = busy || (!ok && !b.closest("header, #setup"));
   $("reset-all").disabled = busy || modState.isDefault !== false || !modState.canReset;
-  $("apply").disabled = busy || !ok || !(dirty || resized());
+  $("apply").disabled = busy || !ok || !(rearranged() || resized());
   if (!ok) return;
   const slide = (id, v) => { const e = $(id); e.value = v; e.style.setProperty("--p", (e.value - e.min) / (e.max - e.min) * 100 + "%"); };
   slide("zoom", Math.log(f.zoom)); slide("rot", f.rot);
@@ -97,17 +130,25 @@ function sync() {
   for (const k in shape) { slide(k, shape[k]); $(k).disabled = busy || !Object.keys(sizes).length; }
   $("widthOut").textContent = `${Math.round(shape.width * 100)}%`; $("thicknessOut").textContent = `${Math.round(shape.thickness * 100)}%`; $("flatOut").textContent = `${Math.round(shape.flat * 100)}%`;
   $("rigid").checked = rigid; $("rigid").disabled = busy || !("world" in sizes);
-  $("random").checked = random; $("random").disabled = busy || typeof modState.random !== "boolean";
-  $("randomRow").title = typeof modState.random === "boolean" ? "" : "Needs UE4SS in the game folder.";
+  $("rigidWorn").checked = rigidWorn; $("rigidWorn").disabled = busy || !("worn" in sizes);
+  for (const [id, on] of [["random", random], ["randomWorn", randomWorn]]) {
+    $(id).checked = on; $(id).disabled = busy || !canRandom();
+    $(id + "Row").title = canRandom() ? "" : "Needs UE4SS in the game folder.";
+  }
   $("preset").disabled = $("width").disabled;
-  $("sizeReset").disabled = busy || !(Object.values(sizes).some(v => v !== 1) || Object.keys(PLAIN).some(k => shape[k] !== PLAIN[k]) || rigid || random);
+  $("sizeReset").disabled = busy || !(Object.values(sizes).some(v => v !== 1) || Object.keys(PLAIN).some(k => shape[k] !== PLAIN[k]) || rigid || rigidWorn || random || randomWorn);
+  $("addSet").disabled = busy || !canRandom() || sets.length >= modState.most;
+  $("addSet").title = !canRandom() ? "Needs UE4SS in the game folder." : sets.length >= modState.most ? `Up to ${modState.most} sets` : "Add a picture set";
+  $("removeSet").disabled = busy || sets.length < 2;
+  $("setHint").textContent = sets.length > 1 ? "New bags show the sets in order, then start again at set 1. Your own first-person view shows set 1."
+    : canRandom() ? "Press + to add more pictures. New bags then show the sets in order." : "More picture sets need UE4SS in the game folder.";
   $("bg").value = f.bg; $("flip").setAttribute("aria-pressed", f.flip);
   $("copy").textContent = active === "front" ? "Use on back too" : "Use on front too";
 }
 function edit(change) {
   if (!faces[active] || busy) return;
   if (!("auto" in change) && ["x", "y", "zoom", "rot"].some(k => k in change)) change.auto = false;
-  Object.assign(faces[active], change); dirty = true; render(); wall();
+  Object.assign(faces[active], change); touch(); render(); wall();
 }
 function select(name) {
   tab = name; if (name !== "size") active = name;
@@ -115,7 +156,7 @@ function select(name) {
     const t = $("tab-" + n), on = n === name; t.setAttribute("aria-selected", on); t.tabIndex = on ? 0 : -1;
     document.body.classList.toggle(n, on);
   }
-  document.querySelector(".work").hidden = name === "size"; document.querySelector(".sizes").hidden = name !== "size";
+  document.querySelector(".work").hidden = $("sets").hidden = name === "size"; document.querySelector(".sizes").hidden = name !== "size";
   $("capOld").hidden = $("capNew").hidden = name !== "size";
   Pillow.compare(name === "size" ? sizes[shown] ?? 1 : null);
   Pillow.face(active); sync(); render(); wall();
@@ -126,20 +167,23 @@ async function loadMod(state) {
   modState = state;
   $("folderName").textContent = state.folder ? last(state.folder) : ""; $("folder").title = state.folder || "Choose the mod folder";
   setup(state); $("loader").hidden = state.loader !== false;
-  faces = {}; sizes = { ...modState.scales }; rigid = !!modState.rigid; random = !!modState.random; dirty = false;
+  faces = {}; sets = []; current = 0; applied = state.pictures; sizes = { ...modState.scales }; rigid = !!modState.rigid; rigidWorn = !!modState.rigidWorn; random = !!modState.random; randomWorn = !!modState.randomWorn;
+  $("setList").replaceChildren();
   sync();
   if (state.missing) return;
   Pillow.load(await api("mesh"));
-  const tex = await createImageBitmap(await api("texture"));
+  const textures = await Promise.all(Array.from({ length: applied }, async (_, n) => createImageBitmap(await api("texture?n=" + n))));
   setShape(modState.shape);
-  const cut = (x, turn) => {
+  const cut = (tex, x, turn) => {
     const w = Math.round(VW), c = new OffscreenCanvas(w, H), g = c.getContext("2d");
     if (turn) { g.translate(w, H); g.rotate(Math.PI); }
     g.drawImage(tex, x, 0, W, H, 0, 0, w, H); return c;
   };
-  faces = { front: makeFace(cut(0)), back: makeFace(cut(W, true)) };
-  saved = { front: { ...faces.front }, back: { ...faces.back } };
-  select(tab);
+  sets = textures.map((tex, from) => {
+    const s = { faces: { front: makeFace(cut(tex, 0)), back: makeFace(cut(tex, W, true)) }, saved: {}, from };
+    remember(s); return s;
+  });
+  showSet(0);
 }
 async function openImage(file) {
   if (!file || busy || !faces.front) return;
@@ -148,7 +192,7 @@ async function openImage(file) {
   try { img = await createImageBitmap(file); } catch { return toast("This picture cannot be opened. Please use a PNG, JPG or WebP file.", true); }
   const max = 4096, k = max / Math.max(img.width, img.height);
   if (k < 1) img = await createImageBitmap(img, { resizeWidth: Math.max(1, Math.round(img.width * k)), resizeHeight: Math.max(1, Math.round(img.height * k)), resizeQuality: "high" });
-  faces[active] = makeFace(img); dirty = true; select(active);
+  faces[active] = makeFace(img); touch(); select(active);
 }
 
 /* ---------- controls ---------- */
@@ -167,7 +211,7 @@ $("flip").onclick = () => edit({ flip: !faces[active].flip });
 $("bg").oninput = e => edit({ bg: e.target.value });
 $("copy").onclick = () => {
   const to = active === "front" ? "back" : "front";
-  faces[to] = { ...faces[active] }; dirty = true; render(); toast(`${NAMES[to]} now has the same picture.`);
+  faces[to] = { ...faces[active] }; touch(); render(); toast(`${NAMES[to]} now has the same picture.`);
 };
 for (const k in LENGTH) {
   $(k).oninput = e => { sizes[k] = +e.target.value; shown = k; Pillow.compare(sizes[k]); sync(); };
@@ -183,10 +227,17 @@ async function reshape() { // only the last value counts while a slider moves
 function setShape(next) { Object.assign(shape, next); VW = W * shape.width; reshape(); }
 for (const k in PLAIN) $(k).oninput = e => { setShape({ [k]: +e.target.value }); render(); sync(); };
 $("rigid").onchange = e => { rigid = e.target.checked; sync(); };
+$("rigidWorn").onchange = e => { rigidWorn = e.target.checked; sync(); };
 $("preset").onclick = () => { setShape(CLEAR); render(); sync(); };
 $("random").onchange = e => { random = e.target.checked; sync(); };
-$("sizeReset").onclick = () => { for (const k in sizes) sizes[k] = 1; rigid = random = false; Pillow.compare(1); setShape(PLAIN); render(); sync(); };
+$("randomWorn").onchange = e => { randomWorn = e.target.checked; sync(); };
+$("sizeReset").onclick = () => { for (const k in sizes) sizes[k] = 1; rigid = rigidWorn = random = randomWorn = false; Pillow.compare(1); setShape(PLAIN); render(); sync(); };
 $("reset").onclick = () => edit({ ...saved[active] });
+
+$("addSet").onclick = () => { sets.push(plainSet()); showSet(sets.length - 1); toast(`Set ${sets.length} added. Choose its pictures.`); };
+$("removeSet").onclick = () => {
+  const n = current + 1; sets.splice(current, 1); showSet(Math.min(current, sets.length - 1)); toast(`Set ${n} removed. Apply to keep the change.`);
+};
 
 const pad = $("crop"); let drag = null;
 pad.onpointerdown = e => { drag = e; pad.setPointerCapture(e.pointerId); };
@@ -218,11 +269,21 @@ addEventListener("paste", e => { const f = [...e.clipboardData.files][0]; if (f)
 
 /* ---------- saving ---------- */
 const png = () => { compose(); return atlas.convertToBlob({ type: "image/png" }); };
+async function pictures() { // which pictures stay, and the new ones
+  const list = [], blobs = [], all = widened();
+  for (const s of sets) {
+    // An unchanged picture is not sent, so it is not compressed a second time.
+    if (s.from !== null && !s.dirty && !all) { list.push("k" + s.from); continue; }
+    faces = s.faces; const b = await png(); list.push("n" + b.size); blobs.push(b);
+  }
+  faces = sets[current].faces; compose();
+  return [list.join(), blobs.length ? new Blob(blobs) : ""];
+}
 $("apply").onclick = e => task(e.target, "Applying…", async () => {
-  // An unchanged picture is not sent, so it is not compressed a second time.
-  modState = await api("apply?" + new URLSearchParams({ ...sizes, ...shape, rigid: +rigid, random: +random }), dirty || widened() ? await png() : "");
+  const [list, body] = await pictures();
+  modState = await api("apply?" + new URLSearchParams({ ...sizes, ...shape, rigid: +rigid, rigidWorn: +rigidWorn, random: +random, randomWorn: +randomWorn, pictures: list }), body);
   sizes = { ...modState.scales };
-  saved = { front: { ...faces.front }, back: { ...faces.back } }; dirty = false;
+  applied = sets.length; sets.forEach((s, i) => { remember(s); s.from = i; });
   toast("Applied. Restart the game to see it.");
 });
 $("export").onclick = e => task(e.target, "Saving…", async () => {
