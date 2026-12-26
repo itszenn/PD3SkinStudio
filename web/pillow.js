@@ -8,7 +8,7 @@ const crop = $("crop").getContext("2d"), atlas = new OffscreenCanvas(1024, 1024)
 // It is a film when one of them has several frames. unread: a film of the mod whose pages were not read yet.
 let sets = [], current = 0, applied = 1, recipes = new Map(); // recipes: by the print of a set
 const IDS = Object.keys(NAMES), PAGE = 672, PAGES = 8; // part of the texture that is on a page of a film, pages sent at once
-const START = 48; // frames of a new film
+const START = 128; // frames of a new film
 let speed = 1, frames = START, clock = 0, playing = true, live = null, ready = false; // of the open set
 const parts = () => faces, largest = () => [1920, 1e8 / frames]; // for film.js; many large frames would use too much memory
 const inUse = () => sets.flatMap(s => [s.faces, s.saved]).flatMap(f => IDS.map(id => f[id]?.source));
@@ -102,9 +102,9 @@ function layout() { // gives the edit area the real proportions of the pillow
 function thumb(i) {
   const c = $("setList").children[i]?.firstElementChild;
   if (!c) return;
-  const g = c.getContext("2d"), f = sets[i].faces.front, s = new OffscreenCanvas(Math.round(VW), H);
-  paint(s.getContext("2d"), f, 0); g.imageSmoothingQuality = "high";
-  g.drawImage(s, 0, 0, s.width, s.width * c.height / c.width, 0, 0, c.width, c.height);
+  const g = c.getContext("2d"), s = new OffscreenCanvas(Math.round(VW), H), w = c.width / 2;
+  g.imageSmoothingQuality = "high";
+  IDS.forEach((id, k) => { paint(s.getContext("2d"), sets[i].faces[id], 0); g.drawImage(s, 0, 0, s.width, Math.min(H, s.width * c.height / w), k * w, 0, w, c.height); }); // front, back
 }
 function listSets() {
   const x = $("setList").scrollLeft;
@@ -245,6 +245,7 @@ function edit(change) {
   if (!("auto" in change) && ["x", "y", "zoom", "rot"].some(k => k in change)) change.auto = false;
   Object.assign(faces[active], change); touch(); render(); wall();
 }
+Pillow.onpick(side => { if (faces[side]) select(side); });
 function select(name) {
   tab = name; if (name !== "size") active = name;
   for (const n of TABS) {
@@ -252,9 +253,9 @@ function select(name) {
     document.body.classList.toggle(n, on);
   }
   document.querySelector(".work").hidden = $("sets").hidden = name === "size"; document.querySelector(".sizes").hidden = name !== "size";
-  $("capOld").hidden = $("capNew").hidden = name !== "size";
+  $("capOld").textContent = name === "size" ? "Original" : "Front"; $("capNew").textContent = name === "size" ? "Changed" : "Back";
   Pillow.compare(name === "size" ? sizes[shown] ?? 1 : null);
-  Pillow.face(active); sync(); render(); wall();
+  Pillow.face(); sync(); render(); wall();
 }
 
 /* ---------- loading ---------- */

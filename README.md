@@ -5,7 +5,7 @@ Put your own pictures into PAYDAY 3: on a body pillow that replaces the loot bag
 ## Pillow
 - A different picture on the front and the back, with position, size, rotation, brightness and background colour
 - GIFs and videos (MP4, WebM) that play on the pillow: drag on a strip of pictures to choose the part, 12 to 128 frames, adjustable speed (needs Animated phone Master)
-- 3D preview of the real model
+- 3D preview of the real model, front and back side by side
 - Width, thickness and flatness, and separate sizes for carried, on the ground and first person
 - Optional: the pillow stays straight when thrown, when carried, or both
 - Optional: front and back take turns on every throw, and every time the pillow is put on a back (needs UE4SS)

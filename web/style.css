@@ -77,8 +77,10 @@ input[role=switch]:checked::before { transform: translateX(18px); }
 input[role=switch]:disabled { opacity: .45; cursor: default; }
 hr { width: 100%; border: 0; border-top: 1px solid rgb(255 255 255 / .18); }
 .cap { position: fixed; top: 82.5vh; left: calc((100vw - 452px) / 2 + var(--x)); translate: -50% 0; font-size: 13px; color: var(--soft); text-shadow: 0 1px 6px rgb(0 0 0 / .7); pointer-events: none; }
-#capOld { --x: -21vh; }
-#capNew { --x: 11vh; }
+#capOld { --x: calc(-18.5vh * var(--zoom, 1)); }
+#capNew { --x: calc(18.5vh * var(--zoom, 1)); }
+.size #capOld { --x: -21vh; }
+.size #capNew { --x: 11vh; }
 #sets { flex: none; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; align-items: center; }
 #sets .hint { grid-column: 1 / -1; }
 #sets .btn { min-height: 38px; padding: 0 14px; }

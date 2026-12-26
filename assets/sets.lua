@@ -76,6 +76,15 @@ local function pictures(mesh)
     return list, turned
 end
 
+-- The game puts its own material on some bags, such as meth. Then the first picture must be set too.
+local FIRST = "/BodyPillowLoot/Materials/M_BodyPillow.M_BodyPillow"
+local function ours(text) return text:find("BodyPillow", 1, true) or text:find("MI_MoneyBag_PD3", 1, true) end
+local function first(mesh)
+    local found = try(function() return StaticFindObject(FIRST) end)
+    if name(found) == "M_BodyPillow" then return found end
+    return try(function() return mesh:GetSkeletalMeshAsset().Materials[1].MaterialInterface end)
+end
+
 local function handle(bag, field, left)
     ExecuteInGameThreadWithDelay(DELAY_MS, function()
         local ok, result = pcall(function()
@@ -90,7 +99,7 @@ local function handle(bag, field, left)
                 log("no extra pictures, slots=" .. tostring(mesh:GetNumMaterials()) .. " first=" .. before)
                 return "done"
             end
-            local pick = choose(id, #list) -- 0 keeps the first picture
+            local pick = choose(id, #list) -- 0 is the first picture
             local other = false
             if turned[pick + 1] then -- only on a back: front, back, front and so on
                 carried = carried + 1
@@ -98,8 +107,13 @@ local function handle(bag, field, left)
             end
             log(string.format("picture %d of %d%s on %s, number %s, was %s", pick + 1, #list + 1,
                 other and " turned" or "", name(bag), tostring(id), before))
-            if pick == 0 and not other then return "done" end
             local wanted = other and turned[pick + 1] or list[pick]
+            if not wanted then
+                if ours(before) then return "done" end
+                log("  its material: " .. tostring(try(function() return mesh:GetMaterial(0):GetFullName() end)))
+                wanted = first(mesh)
+                if not ours(name(wanted)) then log("  first picture not found") return "done" end
+            end
             mesh:SetMaterial(0, wanted)
             log("  now " .. name(mesh:GetMaterial(0)))
             for _, ms in ipairs(CHECKS) do

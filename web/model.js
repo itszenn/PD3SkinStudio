@@ -2,7 +2,8 @@
 const Pillow = (() => {
   const canvas = document.getElementById("stage"), gl = canvas.getContext("webgl", { alpha: true, antialias: true, premultipliedAlpha: true });
   const view = { yaw: -.35, pitch: .06, target: -.35, zoom: 1 };
-  if (!gl) return { texture() {}, face() {}, compare() {}, mesh() {}, load() {} };
+  if (!gl) return { texture() {}, face() {}, onpick() {}, compare() {}, mesh() {}, load() {} };
+  const PLACE = .37; // of the two pillows, in halves of the window height
   let sized = null; // shape tab: scale to show next to the original
   let count = 0, ready = false, queued = false, before = 0;
   const VS = `attribute vec3 p,n;attribute vec2 t;uniform mat3 r;uniform vec4 s;uniform float z;varying vec3 N;varying vec2 T;
@@ -50,8 +51,11 @@ const Pillow = (() => {
     if (count && ready) {
       const gap = view.target - view.yaw;
       if (Math.abs(gap) > .002) { view.yaw += gap * (1 - Math.exp(-dt / 110)); draw(); } else view.yaw = view.target;
-      const cy = Math.cos(view.yaw), sy = Math.sin(view.yaw), cx = Math.cos(view.pitch), sx = Math.sin(view.pitch);
-      gl.uniformMatrix3fv(uR, false, [cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy]);
+      const turn = yaw => {
+        const cy = Math.cos(yaw), sy = Math.sin(yaw), cx = Math.cos(view.pitch), sx = Math.sin(view.pitch);
+        gl.uniformMatrix3fv(uR, false, [cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy]);
+      };
+      turn(view.yaw);
       const k = 3.55 * view.zoom; // centred in the area left of the panel
       const put = (slot, scale, x, y, light) => {
         gl.bindBuffer(gl.ARRAY_BUFFER, vbo[slot]); gl.bindTexture(gl.TEXTURE_2D, tex[slot]);
@@ -60,7 +64,10 @@ const Pillow = (() => {
         gl.uniform4f(uS, k * h / w, k, -452 / w + x * h / w, y);
         gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_SHORT, 0);
       };
-      if (sized === null) put(0, 1, 0, .02, 1);
+      if (sized === null) { // the front on the left, the back on the right
+        put(0, .88, -PLACE * view.zoom, .05, 1);
+        turn(view.yaw + Math.PI); put(0, .88, PLACE * view.zoom, .05, 1);
+      }
       else { // original on the left, changed on the right, standing on one line
         const base = .42, half = 3.55 / 4.6 * base;
         put(1, base, -.42, -.62 + half, .45);
@@ -70,8 +77,8 @@ const Pillow = (() => {
   }
   function draw() { if (!queued) { queued = true; requestAnimationFrame(frame); } }
 
-  let last = null;
-  canvas.addEventListener("pointerdown", e => { last = e; canvas.setPointerCapture(e.pointerId); });
+  let last = null, down = null;
+  canvas.addEventListener("pointerdown", e => { last = down = e; canvas.setPointerCapture(e.pointerId); });
   canvas.addEventListener("pointermove", e => {
     if (!last) return;
     view.target += (e.clientX - last.clientX) * .009; view.yaw = view.target;
@@ -79,7 +86,7 @@ const Pillow = (() => {
     last = e; draw();
   });
   ["pointerup", "pointercancel"].forEach(t => canvas.addEventListener(t, () => { last = null; }));
-  canvas.addEventListener("wheel", e => { view.zoom = Math.max(.6, Math.min(2.5, view.zoom * Math.exp(-e.deltaY * .001))); draw(); }, { passive: true });
+  canvas.addEventListener("wheel", e => { view.zoom = Math.max(.6, Math.min(2.5, view.zoom * Math.exp(-e.deltaY * .001))); document.body.style.setProperty("--zoom", view.zoom); draw(); }, { passive: true });
   addEventListener("resize", draw);
 
   return {
@@ -94,8 +101,14 @@ const Pillow = (() => {
     load,
     mesh(b) { upload(0, b); draw(); },
     compare(scale) { sized = scale; draw(); },
-    face(name) { // turns the short way round
-      const base = name === "back" ? Math.PI - .35 : -.35, turn = 2 * Math.PI;
+    // A click, not a drag: which side was meant?
+    onpick(tell) {
+      canvas.addEventListener("click", e => {
+        if (sized === null && down && Math.hypot(e.clientX - down.clientX, e.clientY - down.clientY) < 4) tell(e.clientX < (innerWidth - 452) / 2 ? "front" : "back");
+      });
+    },
+    face() { // turns the short way round, so that both sides are seen
+      const base = -.35, turn = 2 * Math.PI;
       view.target = base + Math.round((view.yaw - base) / turn) * turn; draw();
     },
   };

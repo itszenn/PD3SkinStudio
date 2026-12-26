@@ -210,18 +210,19 @@ async function wake(id = active) {
 async function put(file) {
   if (!file || !ready) return;
   await task($("open"), "Reading…", async () => {
-    const id = active;
+    const id = active, had = frames;
     let s;
     try {
       const source = await openFile(file), from = origin(file);
       if (source) {
         source.origin = from;
+        if (!IDS.some(k => screens[k].seconds || screens[k].recipe)) frames = 128; // the first animation of a set
         const clip = { start: 0, length: Math.min(source.first, source.duration) };
         s = fresh(await take(source, clip), clip.length, source, clip);
       } else s = fresh([await shrink(await createImageBitmap(file))]);
       s.origin = from;
     } catch {
-      tidy();
+      frames = had; tidy();
       throw new Error(isVideo(file) ? "This video cannot be opened. Please use an MP4 (H.264) or WebM video." : "This file cannot be opened. Please use a PNG, JPG, GIF or WebP picture, or an MP4 or WebM video.");
     }
     stop(id); s.scale = box(s, true); screens[id] = s; clock = 0; tidy();
