@@ -3,7 +3,8 @@
 Put your own pictures into PAYDAY 3: on a body pillow that replaces the loot bag, and on the animated phone screen.
 
 ## Pillow
-- A different picture on the front and the back, with position, size, rotation and background colour
+- A different picture on the front and the back, with position, size, rotation, brightness and background colour
+- GIFs and videos (MP4, WebM) that play on the pillow: drag on a strip of pictures to choose the part, 12 to 128 frames, adjustable speed (needs Animated phone Master)
 - 3D preview of the real model
 - Width, thickness and flatness, and separate sizes for carried, on the ground and first person
 - Optional: the pillow stays straight when thrown, when carried, or both
@@ -13,6 +14,7 @@ Put your own pictures into PAYDAY 3: on a body pillow that replaces the loot bag
 ## Phone
 - A picture, GIF or video (MP4, WebM) for each of the four screens: start, working, success, failed
 - For GIFs and videos: drag on a strip of pictures to choose which part to use, up to 10 seconds of a video
+- Position, size, rotation and brightness for each screen
 - 12 to 128 frames, adjustable speed, optional smudges and reflections
 - Optional: up to 6 picture sets; the next one is shown each time the phone is taken out (needs UE4SS)
 
@@ -25,7 +27,7 @@ You only need the mod for the part you use. `PAYDAY3` is the inner folder, for e
 | For | Mod | Goes into |
 |---|---|---|
 | Pillow | [PDML (PAYDAY 3 Mod Loader)](https://modworkshop.net/mod/59255) | `PAYDAY3\Mods\PDML` |
-| Phone | [Animated phone Master](https://modworkshop.net/mod/58925) | `PAYDAY3\Content\Paks\~mods` |
+| Phone, and pillows that move | [Animated phone Master](https://modworkshop.net/mod/58925) | `PAYDAY3\Content\Paks\~mods` |
 | Front and back in turn, and several picture sets only | [UE4SS for PAYDAY 3](https://modworkshop.net/mod/47771) | `PAYDAY3\Binaries\Win64` |
 
 The pillow is included, and the phone mod is made by this tool.
@@ -42,8 +44,10 @@ Windows may warn about an unknown publisher, because the program is not signed.
 - Before the first change to a mod you installed yourself, the original is saved in `PD3SkinStudio\backup` in your user folder. Keep it: resizing the pillow and **Reset** need it.
 - A new pillow starts at 130% width, 70% thickness and 50% flatness, so the picture shows well. **Back to original shape** gives the shape of the original model.
 - **Reset** gives you the plain pillow or the sample phone pictures, not the pictures the mod came with.
+- A moving pillow set takes 4 MB of graphics memory with 12 frames, 17 MB with 48 and about 30 MB with 96 or 128. That doubles if front and back take turns when carried.
 - Collision does not change, so a very large pillow can clip into bodies and walls.
 - The changing sides and picture sets are only seen on your own screen. The pillow in your own first-person view always shows set 1. A straight pillow on a back can clip into the body.
+- When you apply, the pictures and videos you used are also stored in `AppData\Local\PD3SkinStudio` on your computer, so you can adjust them later without adding them again. Files that are no longer used are removed the next time you apply.
 - The tool has no online features and opens no port. It changes only the mod files you choose, plus the UE4SS scripts `PillowRandomFlip`, `PillowRandomPicture` and `PhonePictureSets` if you let front and back take turns or use several picture sets.
 - To remove a mod, choose **Reset** in its tab first if you used those options. Then delete `PAYDAY3\Mods\BodyPillowLoot` or `PAYDAY3\Content\Paks\~mods\PD3SkinStudio_Phone`.
 

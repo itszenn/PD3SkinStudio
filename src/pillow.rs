@@ -1,8 +1,9 @@
 //! The BodyPillowLoot mod: picture, size, shape and stiffness of the pillow.
 use crate::error::{Error, Result, err, fail};
+use crate::film::Film;
 use crate::iostore::{Store, commit, find, keep, pair, walk};
 use crate::shape::{Shape, V3, bounds, deform, unit};
-use crate::{base, bc1, flip, sets};
+use crate::{base, bc1, flip, phone, sets};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -225,6 +226,8 @@ struct Container {
     asset: usize,
     bulk: usize,
     meshes: Vec<(&'static Mesh, usize)>,
+    /// The first picture when it moves. `store` then has the still one that was there before.
+    first: Option<Film>,
     /// Pictures after the first one. They are not in `store` while the mod is open.
     more: Vec<sets::Picture>,
     /// The carried pillow can show either side. Those pictures are made anew when the mod is written.
@@ -264,12 +267,12 @@ impl Container {
                 store.cas.truncate(start);
             }
         }
-        let mut more = Vec::new();
+        let (mut first, mut more) = (None, Vec::new());
         let turned = sets::turned(&store);
-        if turned || sets::count(&store) > 0 {
-            let (files, pictures) = sets::split(&store)?;
+        if turned || sets::count(&store) > 0 || sets::moving(&store) {
+            let (files, film, pictures) = sets::split(&store)?;
             store = Store::new(files.0, files.1)?;
-            more = pictures;
+            (first, more) = (film, pictures);
         }
         let chunk = |package: [u8; 8], kind: u8| {
             let id = [&package[..], &[0, 0, 0, kind]].concat();
@@ -280,20 +283,20 @@ impl Container {
         };
         let meshes =
             MESHES.iter().filter_map(|m| chunk(m.package, 1).filter(|i| store.span(*i).2 == m.length).map(|i| (m, i))).collect();
-        Ok(Container { store, asset, bulk, meshes, more, turned, extra })
+        Ok(Container { store, asset, bulk, meshes, first, more, turned, extra })
     }
 
     fn files(self) -> Result<(Vec<u8>, Vec<u8>)> {
         let sides = if self.turned {
-            (0..=self.more.len()).map(|n| self.encode(&exchange(&self.image(n)?))).collect::<Result<Vec<_>>>()?
+            (0..=self.more.len()).map(|n| self.exchanged(n)).collect::<Result<Vec<_>>>()?
         } else {
             vec![]
         };
         let tail = Value::Object(self.extra).to_string().into_bytes();
-        let (toc, mut cas) = if self.more.is_empty() && !self.turned {
+        let (toc, mut cas) = if self.more.is_empty() && self.first.is_none() && !self.turned {
             (self.store.toc, self.store.cas)
         } else {
-            sets::add(&self.store, &self.more, &sides)?
+            sets::add(&self.store, self.first.as_ref(), &self.more, &sides)?
         };
         cas.extend(&tail);
         cas.extend((tail.len() as u32).to_le_bytes());
@@ -349,16 +352,40 @@ impl Container {
 
     fn picture(&self, n: usize) -> Result<sets::Picture> {
         match n.checked_sub(1) {
-            None => Ok((self.store.read(self.asset, usize::MAX)?, self.store.read(self.bulk, usize::MAX)?)),
+            None if let Some(film) = &self.first => Ok(sets::Picture::Film(film.clone())),
+            None => Ok(sets::Picture::Still(self.store.read(self.asset, usize::MAX)?, self.store.read(self.bulk, usize::MAX)?)),
             Some(n) => self.more.get(n).cloned().ok_or_else(odd_texture),
         }
     }
 
+    /// Tells one picture from another.
+    fn print(&self, n: usize) -> Result<String> {
+        Ok(match self.picture(n)? {
+            sets::Picture::Still(_, data) => blake3::hash(&data).to_hex()[..32].to_string(),
+            sets::Picture::Film(film) => film.print(),
+        })
+    }
+
     fn image(&self, n: usize) -> Result<Vec<u8>> {
-        let (asset, data) = self.picture(n)?;
+        let sets::Picture::Still(asset, data) = self.picture(n)? else { return Err(odd_texture()) };
         Self::inline_mips(&asset)?;
         let data = data.get(..mip_bytes(SIZE)).ok_or_else(odd_texture)?;
         Ok(bc1::decode(data, SIZE, SIZE))
+    }
+
+    fn film(&self, n: usize) -> Result<Option<Film>> {
+        Ok(match self.picture(n)? {
+            sets::Picture::Film(film) => Some(film),
+            sets::Picture::Still(..) => None,
+        })
+    }
+
+    /// A picture with front and back exchanged.
+    fn exchanged(&self, n: usize) -> Result<sets::Picture> {
+        match self.film(n)? {
+            Some(film) => Ok(sets::Picture::Film(film.exchanged())),
+            None => self.encode(&exchange(&self.image(n)?)),
+        }
     }
 
     fn encode(&self, rgb: &[u8]) -> Result<sets::Picture> {
@@ -370,12 +397,21 @@ impl Container {
             asset[p..p + m.len()].copy_from_slice(m);
             p += m.len() + 16;
         }
-        Ok((asset, bulk.concat()))
+        Ok(sets::Picture::Still(asset, bulk.concat()))
     }
 
-    fn set_first(&mut self, (asset, bulk): &sets::Picture) -> Result<()> {
-        self.store.write(self.bulk, bulk)?;
-        self.store.write(self.asset, asset)
+    fn set_first(&mut self, picture: &sets::Picture) -> Result<()> {
+        match picture {
+            sets::Picture::Still(asset, bulk) => {
+                self.first = None;
+                self.store.write(self.bulk, bulk)?;
+                self.store.write(self.asset, asset)
+            }
+            sets::Picture::Film(film) => {
+                self.first = Some(film.clone());
+                Ok(())
+            }
+        }
     }
 
     fn set_pictures(&mut self, list: &[Picture]) -> Result<()> {
@@ -389,6 +425,11 @@ impl Container {
             .map(|p| match p {
                 Picture::Keep(n) => self.picture(*n),
                 Picture::New(rgb) => self.encode(rgb),
+                Picture::Film(film) => Ok(sets::Picture::Film(film.clone())),
+                Picture::Speed(n, speed) => {
+                    let film = self.film(*n)?.ok_or_else(odd_texture)?;
+                    Ok(sets::Picture::Film(film.with_speed(*speed)?))
+                }
             })
             .collect::<Result<Vec<_>>>()?;
         if all.is_empty() {
@@ -398,7 +439,7 @@ impl Container {
         if !matches!(list[0], Picture::Keep(0)) {
             self.set_first(&all[0])?;
         }
-        if !more.is_empty() || !self.more.is_empty() {
+        if !more.is_empty() || !self.more.is_empty() || self.first.is_some() {
             self.extra.insert("origin".into(), json!(origin));
         }
         self.more = more;
@@ -501,6 +542,10 @@ fn mip_bytes(size: usize) -> usize {
     (size / 4).max(1).pow(2) * 8
 }
 
+fn film_json(f: &Film) -> Value {
+    json!({ "frames": f.frames(), "speed": (f.speed() as f64 * 1000.0).round() / 1000.0 })
+}
+
 fn shape_json(s: Shape) -> Value {
     json!({ "width": s.width, "thickness": s.thickness, "flat": s.flat })
 }
@@ -509,6 +554,10 @@ fn shape_json(s: Shape) -> Value {
 pub enum Picture {
     Keep(usize),
     New(Vec<u8>),
+    /// A new one that moves.
+    Film(Film),
+    /// One of the mod that moves, at another speed.
+    Speed(usize, f32),
 }
 
 /// What to change. `None` keeps the current value.
@@ -582,6 +631,7 @@ impl Mod {
         let mut can_reset = true;
         for c in &all {
             plain &= c.more.is_empty()
+                && c.first.is_none()
                 && !c.turned
                 && c.extra.get("image").is_some_and(|v| v == "plain")
                 && c.shape() == Shape::START
@@ -598,7 +648,10 @@ impl Mod {
             "random": random,
             "randomWorn": random.map(|_| first.turned),
             "pictures": 1 + first.more.len(),
+            "prints": (0..=first.more.len()).map(|n| first.print(n)).collect::<Result<Vec<_>>>()?,
+            "films": (0..=first.more.len()).map(|n| Ok(first.film(n)?.map(|f| film_json(&f)))).collect::<Result<Vec<_>>>()?,
             "most": 1 + sets::MAX,
+            "master": self.master(),
             "scales": scales,
             "shape": shape_json(first.shape()),
             "canReset": can_reset,
@@ -606,8 +659,21 @@ impl Mod {
         }))
     }
 
+    /// Whether "Animated phone Master" is there. Pictures that move need it.
+    fn master(&self) -> Option<bool> {
+        let game = self.folder.ancestors().find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("mods")))?.parent()?;
+        phone::master(&game.join("Content").join("Paks"))
+    }
+
     pub fn image(&self, n: usize) -> Result<Vec<u8>> {
         Container::load(&self.bases[0])?.image(n)
+    }
+
+    /// Width of the pages of a moving picture, and some of them. The program reads several at once.
+    pub fn pages(&self, n: usize, pages: std::ops::Range<usize>) -> Result<(usize, Vec<Vec<u8>>)> {
+        let film = Container::load(&self.bases[0])?.film(n)?.ok_or_else(odd_texture)?;
+        let end = pages.end.min(film.frames());
+        Ok((film.width(), (pages.start..end).map(|p| film.page(p)).collect::<Result<_>>()?))
     }
 
     /// The preview model, taken from the user's own copy of the mod: counts, then position,

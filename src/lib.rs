@@ -2,6 +2,7 @@
 pub mod base;
 pub mod bc1;
 pub mod error;
+pub mod film;
 pub mod flip;
 pub mod iostore;
 pub mod kraken;

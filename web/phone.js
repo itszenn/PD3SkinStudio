@@ -3,6 +3,9 @@ const crop = $("crop").getContext("2d"), wall = $("wall").getContext("2d");
 const phones = Object.fromEntries([...document.querySelectorAll(".phone")].map(b => [b.dataset.screen, b]));
 let live = null, screens = {}, saved = {}, active = "1", speed = 1, frames = 12, gloss = false, savedAll = {}, smudge, ready = false, playing = true, clock = 0, mod = {};
 
+const parts = () => screens, largest = () => [1024, Infinity]; touch = () => {}; // for film.js
+const inUse = () => [{ screens, saved }, ...sets].flatMap(s => IDS.flatMap(id => [s.screens?.[id]?.source, s.saved?.[id]?.source]));
+
 /* ---------- drawing ---------- */
 const now = () => Math.floor(clock * frames) % frames;
 function paint(g, s, f, x = 0, total = frames) {
@@ -14,14 +17,17 @@ function paint(g, s, f, x = 0, total = frames) {
   g.translate(x + W / 2 + s.x, H / 2 + s.y);
   g.rotate(s.rot * Math.PI / 180);
   g.scale(s.flip ? -s.scale : s.scale, s.scale);
+  if (s.light !== 1) g.filter = `brightness(${s.light})`;
   g.drawImage(img, -img.width / 2, -img.height / 2);
   g.restore();
 }
 function draw() {
   if (!ready) return;
+  const n = now();
   for (const id of IDS) {
+    if (same("phone" + id, shown(id), n, gloss, smudge)) continue;
     const g = phones[id].firstElementChild.getContext("2d");
-    paint(g, shown(id), now());
+    paint(g, shown(id), n);
     if (gloss && smudge) {
       g.drawImage(smudge, 0, 0);
       const l = g.createLinearGradient(0, 0, W, H * .7);
@@ -29,15 +35,25 @@ function draw() {
       g.fillStyle = l; g.fillRect(0, 0, W, H);
     }
   }
-  paint(crop, shown(active), now());
-  wall.drawImage($("crop"), 0, 0, 32, 64);
+  if (!same("crop", shown(active), n)) { paint(crop, shown(active), n); stale = true; }
+  // The backdrop is behind all the glass, so changing it is the most work.
+  if (stale && performance.now() - walled > 250) { wall.drawImage($("crop"), 0, 0, 32, 64); stale = false; walled = performance.now(); }
+}
+let stale = false, walled = 0;
+const drawn = {};
+function same(place, s, n, ...more) { // whether a place already shows this; remembers it
+  const look = [s.frames[Math.floor(n * s.frames.length / frames)], ...LOOK.map(k => s[k]), ...more], was = drawn[place];
+  drawn[place] = look; return !!was && look.every((v, i) => v === was[i]);
 }
 // While a part is being chosen, the picture under the pointer is shown.
 const shown = id => live?.id === id ? { ...screens[id], frames: [live.img] } : screens[id];
 let before = 0;
 function loop(t) {
-  if (playing) clock = (clock + Math.min(t - before, 100) / 1000 * speed) % 1; // speed 1 is one loop a second
-  before = t; draw(); playhead(); requestAnimationFrame(loop);
+  if (t - before >= STEP) {
+    if (playing && watched()) clock = (clock + Math.min(t - before, 100) / 1000 * speed) % 1; // speed 1 is one loop a second
+    before = t; playhead();
+  }
+  draw(); requestAnimationFrame(loop);
 }
 
 /* ---------- state ---------- */
@@ -46,11 +62,14 @@ const box = (s, cover) => {
   // scale at which the turned picture covers the screen / fits into it
   return cover ? Math.max((W * c + H * n) / w, (W * n + H * c) / h) : Math.min(W / (w * c + h * n), H / (w * n + h * c));
 };
-const differs = (now, was) => ["frames", "x", "y", "scale", "rot", "flip", "bg"].some(k => now[k] !== was[k]);
+const LOOK = ["x", "y", "scale", "rot", "flip", "bg", "light"];
+const differs = (now, was) => ["frames", ...LOOK].some(k => now[k] !== was[k]);
 const changed = id => ready && differs(screens[id], saved[id]);
-// source: the opened video or GIF; clip: the part of it that is used, in seconds
-const fresh = (frames, seconds = 0, source = null, clip = null) => ({ frames, seconds, source, clip, x: 0, y: 0, scale: 1, rot: 0, flip: false, bg: "#000000" });
-function edit(patch) { if (!ready || busy) return; Object.assign(screens[active], patch); sync(); }
+// source: the opened video or GIF; clip: the part of it that is used, in seconds; origin: the file itself.
+// recipe: how a picture from the mod was made. Its file is opened again when the screen is looked at.
+const fresh = (frames, seconds = 0, source = null, clip = null) => ({ frames, seconds, source, clip, x: 0, y: 0, scale: 1, rot: 0, flip: false, bg: "#000000", light: 1, origin: null, recipe: null });
+const waking = () => !!jobs[active]?.wake;
+function edit(patch) { if (!ready || busy || waking()) return; Object.assign(screens[active], patch); sync(); }
 const dirty = () => IDS.some(changed) || speed !== savedAll.speed || frames !== savedAll.frames || gloss !== savedAll.gloss || rearranged();
 function sync() {
   for (const b of document.querySelectorAll("button, input")) if (!b.closest("dialog")) b.disabled = busy || (!ready && !b.closest("header, #setup"));
@@ -63,13 +82,14 @@ function sync() {
   $("thumb").style.transform = `translateX(${(active - 1) * 100}%)`;
   if (ready) {
     const s = screens[active];
-    $("zoom").value = Math.log2(s.scale / box(s, true)); $("rot").value = s.rot; $("bg").value = s.bg;
+    $("zoom").value = Math.log2(s.scale / box(s, true)); $("rot").value = s.rot; $("bg").value = s.bg; $("light").value = s.light; $("lightOut").textContent = Math.round(s.light * 100) + "%";
+    for (const id of ["zoom", "rot", "light", "bg", "cover", "contain", "turn", "flip"]) $(id).disabled = busy || waking();
     $("zoomOut").textContent = Math.round(s.scale / box(s, true) * 100) + "%"; $("rotOut").textContent = s.rot + "°";
     $("flip").setAttribute("aria-pressed", s.flip);
-    $("undo").disabled = busy || !changed(active) && !jobs[active];
+    $("undo").disabled = busy || waking() || !changed(active) && !jobs[active];
     $("match").disabled = busy || cutting() || !s.seconds;
     showClip();
-    $("info").textContent = s.seconds ? `${s.seconds.toFixed(1)} seconds of ${s.source.kind}, split into ${frames} frames.` + (frames / s.seconds < 8 ? " Choose more frames or a shorter part for smoother motion." : "")
+    if (!waking()) $("info").textContent = s.seconds ? `${s.seconds.toFixed(1)} seconds of ${s.source.kind}, split into ${frames} frames.` + (frames / s.seconds < 8 ? " Choose more frames or a shorter part for smoother motion." : "")
       : s.frames.length === 1 ? "A still picture. Use a GIF or video to make it move." : "This is what the mod shows now.";
     $("speed").value = speed; $("speedOut").textContent = speed.toFixed(2);
     $("apply").disabled = busy || cutting() || !dirty();
@@ -88,12 +108,13 @@ function sync() {
 
 /* ---------- picture sets ---------- */
 // The set being edited is in the variables at the top, the others wait here. from: its number in the mod, or null.
-let sets = [], current = 0, applied = 1;
+let sets = [], current = 0, applied = 1, recipes = new Map(); // recipes: by the print of a set
 const copies = list => Object.fromEntries(IDS.map(id => [id, { ...list[id] }]));
 const stash = () => { if (sets[current]) Object.assign(sets[current], { screens, saved, speed, frames, gloss, savedAll }); };
 const edited = s => s.from === null || !!s.screens && (IDS.some(id => differs(s.screens[id], s.saved[id])) || ["speed", "frames", "gloss"].some(k => s[k] !== s.savedAll[k]));
 const rearranged = () => sets.length !== applied || sets.some((s, i) => s.from !== i || (i !== current && edited(s)));
 const several = () => mod.most > 1 && mod.ue4ss === true;
+let seen = -1, seenOf = 0;
 function showSets() {
   const box = $("setList");
   if (box.children.length !== sets.length) box.replaceChildren(...sets.map(() => {
@@ -107,6 +128,7 @@ function showSets() {
     b.lastElementChild.textContent = i + 1; b.setAttribute("aria-label", `Set ${i + 1}`); b.setAttribute("aria-pressed", i === current);
     b.disabled = busy || cutting();
   });
+  if (seen !== current || seenOf !== sets.length) { seen = current; seenOf = sets.length; reveal(current); }
   $("addSet").disabled = busy || cutting() || !several() || sets.length >= mod.most;
   $("addSet").title = several() && sets.length >= mod.most ? `Up to ${mod.most} sets` : "Add a picture set";
   $("removeSet").disabled = busy || cutting() || sets.length < 2;
@@ -121,7 +143,7 @@ async function read(s) { // gets the pictures of a set from the mod
   for (let r = 0; r < IDS.length; r++) {
     const list = [];
     for (let f = 0; f < counts[r]; f++, n++) list.push(await createImageBitmap(sheet, n % SHEET * W, Math.floor(n / SHEET) * H, W, H));
-    s.saved[IDS[r]] = fresh(list);
+    s.saved[IDS[r]] = { ...fresh(list), recipe: recipes.get(s.print)?.[IDS[r]] || null };
   }
   sheet.close(); s.screens = copies(s.saved);
 }
@@ -130,16 +152,17 @@ async function enter(i) { // makes a set the one that is edited
   if (!s.screens) await read(s);
   stash();
   // Pictures take much memory, and those in the mod can be read again.
-  if (old && old !== s && !edited(old) && !IDS.some(id => old.screens[id].source)) old.screens = old.saved = null;
+  if (old && old !== s && !edited(old) && IDS.every(id => !old.screens[id].origin || recipes.get(old.print)?.[id])) old.screens = old.saved = null;
   current = i; ({ screens, saved, speed, frames, gloss, savedAll } = s);
   for (const id of IDS) stop(id);
-  live = filmOf = null; clock = 0; ready = true; tidy();
+  live = filmOf = null; clock = 0; ready = true; tidy(); wake();
 }
 const openSet = i => i === current ? undefined : task($("open"), "Reading…", () => enter(i));
 async function load(state) {
   setup(state); live = null; for (const id of IDS) stop(id);
   if (state.missing) { mod = state; ready = false; return; }
-  const list = state.sets.map((v, from) => ({ from, ...v, savedAll: { ...v } }));
+  recipes = await Originals.recall();
+  const list = state.sets.map((v, from) => ({ from, ...v, savedAll: { speed: v.speed, frames: v.frames, gloss: v.gloss } }));
   await read(list[0]);
   mod = state; sets = []; $("setList").replaceChildren(); sets = list; current = -1; applied = list.length;
   await enter(0);
@@ -154,68 +177,35 @@ async function icons(list) { // small pictures of the sets that are not open
 }
 
 /* ---------- reading pictures ---------- */
-const LONGEST = 10, SHORTEST = .2; // seconds; 10 is the slowest speed
-const isVideo = f => f.type.startsWith("video/") || /\.(mp4|m4v|mov|webm|mkv)$/i.test(f.name);
-async function shrink(img, max = 1024) { // large originals would use too much memory
-  const w = img.videoWidth || img.displayWidth || img.width, h = img.videoHeight || img.displayHeight || img.height, k = Math.min(1, max / Math.max(w, h));
-  return createImageBitmap(img, { resizeWidth: Math.max(1, Math.round(w * k)), resizeHeight: Math.max(1, Math.round(h * k)), resizeQuality: "high" });
-}
-function until(v, event, act) {
-  return new Promise((yes, no) => {
-    const timer = setTimeout(() => no(new Error("timeout")), 20000), end = f => () => { clearTimeout(timer); v.onerror = v["on" + event] = null; f(); };
-    v["on" + event] = end(yes); v.onerror = end(() => no(new Error("unreadable")));
-    act();
-  });
-}
-// A source gives the picture at any time: at(seconds, largest side). It reads one at a time.
-const inTurn = read => { let last = Promise.resolve(); return (...a) => last = last.catch(() => {}).then(() => read(...a)); };
-async function openVideo(file) {
-  const v = document.createElement("video"), url = URL.createObjectURL(file);
-  const close = () => { v.removeAttribute("src"); v.load(); URL.revokeObjectURL(url); };
-  v.muted = true; v.preload = "auto";
-  try {
-    await until(v, "loadeddata", () => { v.src = url; });
-    if (!v.videoWidth) throw new Error("no picture"); // sound only, or a format Windows cannot show
-    if (!isFinite(v.duration)) await until(v, "seeked", () => { v.currentTime = 1e7; }); // recordings that do not store their length
-  } catch (e) { close(); throw e; }
-  const duration = v.duration;
-  const at = inTurn(async (t, max) => { await until(v, "seeked", () => { v.currentTime = Math.min(t, duration); }); return shrink(v, max); });
-  return { kind: "video", duration, longest: Math.min(LONGEST, duration), first: 3, at, close };
-}
-async function openGif(file) { // null when the picture does not move
-  if (!window.ImageDecoder || !await ImageDecoder.isTypeSupported(file.type)) return null;
-  const d = new ImageDecoder({ data: await file.arrayBuffer(), type: file.type }), ends = [];
-  let total = 0;
-  try {
-    await d.completed; await d.tracks.ready;
-    const count = d.tracks.selectedTrack.frameCount;
-    for (let i = 0; i < count && count > 1; i++) {
-      const { image } = await d.decode({ frameIndex: i });
-      total += (image.duration || 100000) / 1e6; ends.push(total); image.close();
+// Opens the file of a screen again and makes the same pictures from it. False when it was stopped.
+async function rouse(id, job) {
+  const r = screens[id].recipe, look = Object.fromEntries(LOOK.map(k => [k, r[k]])), on = () => !job.wake || jobs[id] === job;
+  let s;
+  if (r.clip) {
+    let source = [...sources].find(x => x.origin?.id === r.id);
+    if (!source) {
+      source = await openFile(await Originals.file(r.id)); source.origin = { id: r.id };
+      source.view = clamp(r.clip.start + r.clip.length / 2 - source.span / 2, 0, source.duration - source.span);
     }
-  } catch (e) { d.close(); throw e; }
-  if (!ends.length) { d.close(); return null; }
-  const at = inTurn(async (t, max) => {
-    const i = ends.findIndex(e => e > t), { image } = await d.decode({ frameIndex: i < 0 ? ends.length - 1 : i });
-    try { return await shrink(image, max); } finally { image.close(); }
-  });
-  return { kind: "GIF", duration: total, longest: total, first: total, at, close: () => d.close() };
-}
-// The pictures of one part, at even steps. Gives up when `wanted` says so.
-async function take(source, clip, wanted = () => true) {
-  const list = [];
-  for (let f = 0; f < frames; f++) {
-    list.push(await source.at(clip.start + (f + .5) * clip.length / frames));
-    if (!wanted()) return null;
-    const done = Math.round((f + 1) / frames * 100) + "%";
-    if (busy) $("open").textContent = `Reading… ${done}`; else if (jobs[active]) $("picked").textContent = `Updating… ${done}`;
+    job.source = source;
+    const list = on() && await take(source, r.clip, on);
+    if (!list) return false;
+    s = fresh(list, r.clip.length, source, r.clip); s.origin = source.origin;
+    if (!source.strip) films(source);
+  } else {
+    s = fresh([await shrink(await createImageBitmap(await Originals.file(r.id)))]); s.origin = { id: r.id };
+    if (!on()) return false;
   }
-  return list;
+  Object.assign(s, look);
+  if (saved[id].recipe === r) saved[id] = { ...s };
+  screens[id] = s; return true;
 }
-const sources = new Set();
-function tidy() { // closes files no screen uses any more
-  const used = new Set([{ screens, saved }, ...sets].flatMap(s => IDS.flatMap(id => [s.screens?.[id]?.source, s.saved?.[id]?.source])));
-  for (const s of sources) if (!used.has(s)) { sources.delete(s); s.close(); }
+const forget = id => { screens[id].recipe = null; saved[id].recipe = null; toast("The original file of this screen could not be opened. Please add it again.", true); };
+async function wake(id = active) {
+  if (!ready || !screens[id]?.recipe || jobs[id] || drafts[id]) return;
+  const job = jobs[id] = { wake: true }; $("info").textContent = "Opening your file again…"; sync();
+  try { await rouse(id, job); } catch { if (jobs[id] === job) forget(id); }
+  if (jobs[id] === job) { stop(id); sync(); }
 }
 async function put(file) {
   if (!file || !ready) return;
@@ -223,13 +213,13 @@ async function put(file) {
     const id = active;
     let s;
     try {
-      const source = isVideo(file) ? await openVideo(file) : await openGif(file);
+      const source = await openFile(file), from = origin(file);
       if (source) {
-        sources.add(source);
-        source.span = source.duration > 20 && source.kind === "video" ? 15 : source.duration; source.view = 0;
+        source.origin = from;
         const clip = { start: 0, length: Math.min(source.first, source.duration) };
         s = fresh(await take(source, clip), clip.length, source, clip);
       } else s = fresh([await shrink(await createImageBitmap(file))]);
+      s.origin = from;
     } catch {
       tidy();
       throw new Error(isVideo(file) ? "This video cannot be opened. Please use an MP4 (H.264) or WebM video." : "This file cannot be opened. Please use a PNG, JPG, GIF or WebP picture, or an MP4 or WebM video.");
@@ -238,143 +228,16 @@ async function put(file) {
     if (!s.source) return;
     // The speed is shared, so it only follows this file when no other new animation needs it.
     if (!IDS.some(k => k !== id && screens[k].seconds)) speed = natural(s);
-    film(s.source, "strip"); if (s.source.span < s.source.duration) film(s.source, "whole");
+    films(s.source);
   });
 }
-const natural = s => Math.min(6, Math.max(.1, Math.round(100 / s.seconds) / 100));
-
-/* ---------- choosing a part ---------- */
-const jobs = {}, drafts = {}; // per screen: a part being read, and a part not in use yet
-const cutting = () => IDS.some(id => jobs[id] || drafts[id]);
-const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-const time = t => { const m = Math.floor((t + .05) / 60), s = Math.max(0, t - m * 60).toFixed(1); return m ? `${m}:${s.padStart(4, "0")}` : `${s} s`; };
-function stop(id) { delete jobs[id]; delete drafts[id]; if (live?.id === id) live = null; }
-
-// Small pictures along the time line.
-async function film(source, key) {
-  const c = new OffscreenCanvas(928, key === "strip" ? 112 : 56), g = c.getContext("2d"), job = source[key + "Job"] = {};
-  const [from, length] = key === "strip" ? [source.view, source.span] : [0, source.duration];
-  source[key] = c;
-  try {
-    const { width, height } = await source.at(from, 240), n = clamp(Math.round(c.width / (c.height * width / height)), 5, 16);
-    for (let i = 0; i < n; i++) {
-      const img = await source.at(from + (i + .5) * length / n, 240);
-      if (source[key + "Job"] !== job) return;
-      const w = c.width / n, k = Math.max(w / img.width, c.height / img.height);
-      g.save(); g.beginPath(); g.rect(i * w, 0, w + 1, c.height); g.clip();
-      g.drawImage(img, i * w + (w - img.width * k) / 2, (c.height - img.height * k) / 2, img.width * k, img.height * k);
-      g.restore(); img.close(); showFilm();
-    }
-  } catch { /* the file was closed */ }
-}
-function showFilm() {
-  const s = screens[active].source; if (!s) return;
-  for (const key of ["strip", "whole"]) {
-    const g = $(key).getContext("2d"); g.clearRect(0, 0, 928, 112);
-    if (s[key]) g.drawImage(s[key], 0, 0);
-  }
-}
-const place = (el, from, to) => { el.style.left = from * 100 + "%"; el.style.width = (to - from) * 100 + "%"; };
-let filmOf = null;
-function showClip() {
-  const s = screens[active], c = drafts[active] || s.clip, src = s.source;
-  $("clip").hidden = !src; if (!src) { filmOf = null; return; }
-  if (filmOf !== src) { filmOf = src; showFilm(); }
-  const a = (c.start - src.view) / src.span, b = (c.start + c.length - src.view) / src.span;
-  place($("part"), a, b); place($("dimLeft"), 0, clamp(a, 0, 1)); place($("dimRight"), clamp(b, 0, 1), 1);
-  $("wholeBox").hidden = src.span >= src.duration;
-  $("how").textContent = "Drag the ends to trim, or the middle to move." + ($("wholeBox").hidden ? "" : " Click the small strip to jump anywhere in the video.");
-  place($("spot"), c.start / src.duration, (c.start + c.length) / src.duration);
-  $("range").textContent = `${time(c.start)} – ${time(c.start + c.length)}`;
-  $("picked").textContent = jobs[active] ? "Updating…" : `${c.length.toFixed(1)} s of ${time(src.duration)}` + (c.length > src.longest - .05 && src.longest < src.duration ? " (longest)" : "");
-  for (const [part, value] of [["start", c.start], ["end", c.start + c.length], ["move", c.start]]) {
-    const e = document.querySelector(`#part [data-part=${part}]`);
-    e.setAttribute("aria-valuemin", 0); e.setAttribute("aria-valuemax", src.duration.toFixed(1)); e.setAttribute("aria-valuenow", value.toFixed(1)); e.setAttribute("aria-valuetext", time(value));
-  }
-}
-function playhead() {
-  const s = ready && screens[active];
-  $("head").hidden = !s?.source || !!drafts[active];
-  if (!$("head").hidden) $("head").style.left = clock * 100 + "%";
-}
-// Moves one end or the whole part to a time. Stays inside the time line that is shown.
-function moved(src, c, part, t, whole = false) {
-  const low = whole ? 0 : src.view, high = whole ? src.duration : src.view + src.span, least = Math.min(SHORTEST, src.duration), end = c.start + c.length;
-  if (part === "start") { const start = clamp(t, Math.max(low, end - src.longest), end - least); return { start, length: end - start }; }
-  if (part === "end") return { start: c.start, length: clamp(t, c.start + least, Math.min(high, c.start + src.longest)) - c.start };
-  return { start: clamp(t, low, Math.max(low, high - c.length)), length: c.length };
-}
-let wanted = null, looking = false;
-async function look(id, t) { // shows the picture at a time; only the newest wish counts
-  wanted = { id, t }; if (looking) return;
-  looking = true;
-  while (wanted) {
-    const w = wanted, src = screens[w.id].source; wanted = null;
-    try { const img = src && await src.at(clamp(w.t, 0, src.duration - .01)); if (img && drafts[w.id]) live = { id: w.id, img }; } catch { /* the file was closed */ }
-  }
-  looking = false;
-}
-function draft(id, clip, part) {
-  delete jobs[id]; drafts[id] = clip;
-  look(id, part === "end" ? clip.start + clip.length - .02 : clip.start); sync();
-}
-async function use(id) { // reads the pictures of the chosen part
-  const clip = drafts[id], old = screens[id], src = old.source; if (!clip) return;
-  if (src.span < src.duration && (clip.start < src.view + 1 || clip.start + clip.length > src.view + src.span - 1 || src.stale)) {
-    const view = clamp(clip.start + clip.length / 2 - src.span / 2, 0, src.duration - src.span);
-    if (view !== src.view || src.stale) { src.view = view; src.stale = false; film(src, "strip"); showFilm(); }
-  }
-  if (clip.start === old.clip.start && clip.length === old.clip.length) { stop(id); sync(); return; }
-  const job = jobs[id] = {}, follow = speed === natural(old); sync();
-  try {
-    const list = await take(src, clip, () => jobs[id] === job);
-    if (!list) return;
-    screens[id] = { ...screens[id], frames: list, seconds: clip.length, clip };
-    if (follow) speed = natural(screens[id]);
-    if (id === active) clock = 0;
-  } catch { if (jobs[id] === job) toast("This part cannot be read. Please choose another one.", true); }
-  if (jobs[id] === job) { stop(id); sync(); }
-}
-let trim = null, later;
-function grab(e, whole) {
-  const s = screens[active]; if (busy || !s.source || e.button) return;
-  const src = s.source, el = e.currentTarget, r = $(whole ? "whole" : "strip").getBoundingClientRect(), len = whole ? src.duration : src.span;
-  const at = x => (whole ? 0 : src.view) + (x - r.left) / r.width * len, c = { ...(drafts[active] || s.clip) }, t = at(e.clientX);
-  let part = !whole && e.target.closest("[data-part]")?.dataset.part, hold;
-  if (part) hold = t - (part === "end" ? c.start + c.length : c.start);
-  else { part = "move"; hold = whole && t > c.start && t < c.start + c.length ? t - c.start : c.length / 2; } // outside: the part jumps there
-  clearTimeout(later);
-  trim = { id: active, go(x) {
-    const next = moved(src, c, part, at(x) - hold, whole);
-    if (whole) { src.view = clamp(next.start + next.length / 2 - src.span / 2, 0, src.duration - src.span); if (!src.stale) { src.stale = true; src.stripJob = null; src.strip = null; showFilm(); } }
-    draft(this.id, next, part);
-  } };
-  el.setPointerCapture(e.pointerId); e.preventDefault();
-  e.target.closest("[tabindex]")?.focus({ preventScroll: true });
-  trim.go(e.clientX);
-}
-for (const [box, whole] of [["trim", false], ["wholeBox", true]]) {
-  $(box).onpointerdown = e => grab(e, whole);
-  const drop = () => { if (!trim) return; const { id } = trim; trim = null; use(id); };
-  $(box).onpointermove = e => e.buttons ? trim?.go(e.clientX) : drop(); // the button may be let go outside the window
-  $(box).onpointerup = $(box).onpointercancel = $(box).onlostpointercapture = drop;
-  addEventListener("blur", drop);
-}
-$("part").onkeydown = e => {
-  const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key], part = e.target.dataset.part, id = active, s = screens[id];
-  if (!d || !part || !s.source || busy) return;
-  e.preventDefault();
-  const c = drafts[id] || s.clip, step = d * (e.shiftKey ? 1 : .1);
-  draft(id, moved(s.source, c, part, (part === "end" ? c.start + c.length : c.start) + step, true), part);
-  clearTimeout(later); later = setTimeout(use, 350, id);
-};
-
 /* ---------- controls ---------- */
-document.querySelectorAll("[data-screen]").forEach(b => b.onclick = () => { active = b.dataset.screen; sync(); });
+document.querySelectorAll("[data-screen]").forEach(b => b.onclick = () => { active = b.dataset.screen; sync(); wake(); });
 $("open").onclick = () => $("file").click();
 $("file").onchange = e => { put(e.target.files[0]); e.target.value = ""; };
 $("zoom").oninput = e => edit({ scale: box(screens[active], true) * 2 ** +e.target.value });
 $("rot").oninput = e => edit({ rot: +e.target.value });
+$("light").oninput = e => edit({ light: +e.target.value });
 $("cover").onclick = () => edit({ scale: box(screens[active], true), x: 0, y: 0 });
 $("contain").onclick = () => edit({ scale: box(screens[active], false), x: 0, y: 0 });
 $("turn").onclick = () => { const s = screens[active], k = s.scale / box(s, true); s.rot = s.rot + 90 > 180 ? s.rot - 270 : s.rot + 90; edit({ scale: k * box(s, true) }); };
@@ -384,7 +247,7 @@ $("undo").onclick = () => {
   const s = screens[active];
   if (s.source && speed === natural(s)) speed = savedAll.speed; // was set for this file
   stop(active);
-  edit({ ...saved[active] });
+  edit({ ...saved[active] }); wake();
 };
 $("toAll").onclick = () => { for (const id of IDS) if (id !== active) screens[id] = { ...screens[active] }; sync(); toast("All four screens now have this picture."); };
 $("play").onclick = () => { playing = !playing; sync(); };
@@ -394,6 +257,7 @@ $("frames").onchange = e => {
   task($("open"), "Reading…", async () => { // split animations again, each one once
     const done = new Map();
     for (const id of IDS) {
+      if (screens[id].recipe?.clip) { try { await rouse(id, {}); } catch { forget(id); } continue; }
       const s = screens[id]; if (!s.seconds) continue;
       if (!done.has(s.frames)) done.set(s.frames, await take(s.source, s.clip));
       screens[id] = { ...s, frames: done.get(s.frames) };
@@ -436,12 +300,14 @@ $("removeSet").onclick = () => task($("removeSet"), "Remove", async () => {
   sets.splice(current, 1); current = -1; await enter(next); toast(`Set ${n} removed. Apply to keep the change.`);
 });
 
-async function packed(s, ids, count) { // the pictures of a set, side by side
-  if (!ids.length) return "";
-  const total = ids.reduce((n, id) => n + count(id), 0), c = new OffscreenCanvas(SHEET * W, Math.ceil(total / SHEET) * H), g = c.getContext("2d");
+async function send(s, ids, count) { // the pictures of a set, in rows
+  const c = new OffscreenCanvas(SHEET * W, H), g = c.getContext("2d"), total = ids.reduce((n, id) => n + count(id), 0);
   let n = 0;
-  for (const id of ids) for (let f = 0; f < count(id); f++, n++) { g.setTransform(1, 0, 0, 1, 0, Math.floor(n / SHEET) * H); paint(g, s.screens[id], f, n % SHEET * W, s.frames); }
-  return c.convertToBlob();
+  for (const id of ids) for (let f = 0; f < count(id); f++) {
+    paint(g, s.screens[id], f, n % SHEET * W, s.frames);
+    if (++n % SHEET && n < total) continue;
+    await api("row?n=" + Math.floor((n - 1) / SHEET), raw(c)); $("apply").textContent = `Applying… ${Math.round(n / total * 100)}%`;
+  }
 }
 $("apply").onclick = () => task($("apply"), "Applying…", async () => {
   stash();
@@ -450,13 +316,23 @@ $("apply").onclick = () => task($("apply"), "Applying…", async () => {
     if (!edited(s)) { list.push("k" + s.from); continue; }
     const ids = s.from === null || s.frames !== s.savedAll.frames ? IDS : IDS.filter(id => differs(s.screens[id], s.saved[id]));
     const count = id => s.screens[id].frames.length > 1 ? s.frames : 1;
-    await api(`draft?draft=${n}&from=${s.from ?? "new"}&screens=${ids.map(id => id + ":" + count(id)).join()}&speed=${s.speed}&frames=${s.frames}&gloss=${+s.gloss}`, await packed(s, ids, count));
+    await send(s, ids, count);
+    await api(`draft?draft=${n}&from=${s.from ?? "new"}&screens=${ids.map(id => id + ":" + count(id)).join()}&speed=${s.speed}&frames=${s.frames}&gloss=${+s.gloss}`, "");
     list.push("d" + n++);
   }
   mod = await api("apply?sets=" + list.join(), "");
+  const notes = new Map(), blobs = new Map();
+  sets.forEach((s, i) => {
+    const note = s.screens ? Object.fromEntries(IDS.map(id => [id, made(s.screens[id], ["clip", ...LOOK])])) : recipes.get(s.print);
+    if (s.screens) for (const id of IDS) { const o = s.screens[id].origin; if (o?.blob) blobs.set(o.id, o.blob); }
+    s.print = mod.sets[i].print;
+    if (note && Object.values(note).some(Boolean)) notes.set(s.print, note);
+  });
+  recipes = notes;
+  let kept = true; try { await Originals.keep(mod.folder, notes, blobs); } catch { kept = false; recipes = new Map(); }
   sets.forEach((s, i) => { s.from = i; if (s.screens) { s.saved = copies(s.screens); s.savedAll = { speed: s.speed, frames: s.frames, gloss: s.gloss }; } });
   applied = sets.length; ({ saved, savedAll } = sets[current]); tidy();
-  toast("Applied. Restart the game to see it.");
+  toast(kept ? "Applied. Restart the game to see it." : NOT_KEPT, !kept);
 });
 $("reset").onclick = () => {
   const d = $("confirm"); d.returnValue = ""; d.showModal();

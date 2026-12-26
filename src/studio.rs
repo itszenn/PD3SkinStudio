@@ -1,11 +1,12 @@
 //! Answers the requests of the page: static files, and both editors under `/api`.
 use crate::base;
 use crate::error::{Error, Result, err, fail};
+use crate::film::{self, Film};
 use crate::phone::{self, CELL_H, CELL_W, Draft, Pick, SCREENS, SHEET};
 use crate::phone_new;
 use crate::pillow::{self, Change, Picture, SIZE};
 use crate::shape::Shape;
-use crate::steam;
+use crate::{sets, steam};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder};
 use serde_json::{Value, json};
@@ -48,7 +49,14 @@ pub struct Studio {
     phone: Option<PathBuf>,
     /// Edited phone sets on their way into the mod.
     drafts: Vec<Draft>,
+    /// Moving pillow pictures on their way into the mod, and how many pages each has so far.
+    films: Vec<(Film, usize)>,
+    /// Rows of phone pictures for the next draft.
+    rows: Vec<image::RgbImage>,
 }
+
+/// Most pages of a moving picture in one answer.
+const PAGES: usize = 8;
 
 fn png(px: &[u8], w: usize, h: usize, colour: ExtendedColorType) -> Result<Vec<u8>> {
     let mut out = Vec::new();
@@ -62,19 +70,37 @@ fn bad_picture() -> Error {
     err("The picture could not be read.")
 }
 
+/// A PNG, or plain pixels: `RAW0`, width, height, RGB. The editors send many frames as pixels, because it is much faster.
 fn picture(body: &[u8]) -> Result<image::RgbImage> {
+    if let Some(rest) = body.strip_prefix(b"RAW0") {
+        let (w, rest) = rest.split_first_chunk().ok_or_else(bad_picture)?;
+        let (h, px) = rest.split_first_chunk().ok_or_else(bad_picture)?;
+        let (w, h) = (u32::from_le_bytes(*w), u32::from_le_bytes(*h));
+        if u64::from(w) * u64::from(h) * 3 != px.len() as u64 {
+            return Err(bad_picture());
+        }
+        return image::RgbImage::from_raw(w, h, px.to_vec()).ok_or_else(bad_picture);
+    }
     let mut r = image::ImageReader::with_format(std::io::Cursor::new(body), image::ImageFormat::Png);
     r.no_limits();
     Ok(r.decode().map_err(|_| bad_picture())?.into_rgb8())
 }
 
-/// `list` has an entry for each picture: `k2` keeps number 2, `n5000` is a new PNG with 5000 bytes in `body`.
-fn pillow_pictures(list: &str, mut body: &[u8]) -> Result<Vec<Picture>> {
+/// `list` has an entry for each picture: `k2` keeps number 2, `n5000` is a new PNG with 5000 bytes in `body`,
+/// `f0` is the first of `films`, `s2:0.4` keeps the moving number 2 at another speed.
+fn pillow_pictures(list: &str, mut body: &[u8], films: &[(Film, usize)]) -> Result<Vec<Picture>> {
     list.split(',')
         .map(|p| {
             let number = |t: &str| t.parse::<usize>().map_err(|_| bad_picture());
             if let Some(n) = p.strip_prefix('k') {
                 return Ok(Picture::Keep(number(n)?));
+            }
+            if let Some(n) = p.strip_prefix('f') {
+                let (film, pages) = films.get(number(n)?).ok_or_else(bad_picture)?;
+                return if *pages == film.frames() { Ok(Picture::Film(film.clone())) } else { Err(bad_picture()) };
+            }
+            if let Some((n, speed)) = p.strip_prefix('s').and_then(|p| p.split_once(':')) {
+                return Ok(Picture::Speed(number(n)?, speed.parse().map_err(|_| bad_picture())?));
             }
             let size = number(p.strip_prefix('n').ok_or_else(bad_picture)?)?;
             let (png, rest) = body.split_at_checked(size).ok_or_else(bad_picture)?;
@@ -143,7 +169,7 @@ impl Studio {
         let saved = |k: &str| settings[k].as_str().map(PathBuf::from);
         let pillow = saved("pillow").filter(|p| pillow::locate(p).as_deref() == Some(p)).or_else(find_pillow);
         let phone = saved("phone").filter(|p| phone::locate(p).is_some()).or_else(find_phone);
-        Studio { data, settings, dialogs, pillow, phone, drafts: Vec::new() }
+        Studio { data, settings, dialogs, pillow, phone, drafts: Vec::new(), films: Vec::new(), rows: Vec::new() }
     }
 
     fn remember(&mut self, key: &str, value: &str) {
@@ -217,9 +243,55 @@ impl Studio {
                 }
                 ok(BINARY, self.pillow()?.preview(shape)?)
             }
+            // Pages lie side by side.
+            (false, "pillow/pages") => {
+                let mut q = numbers(query)?;
+                let [n, from, to] = ["n", "from", "to"].map(|k| take(&mut q, k).unwrap_or(0.0) as usize);
+                let (w, pages) = self.pillow()?.pages(n, from..to.min(from + PAGES))?;
+                let all = w * pages.len();
+                let mut px = vec![0; all * film::HEIGHT * 3];
+                for (k, page) in pages.iter().enumerate() {
+                    for (y, line) in page.chunks_exact(w * 3).enumerate() {
+                        let at = (y * all + k * w) * 3;
+                        px[at..at + w * 3].copy_from_slice(line);
+                    }
+                }
+                ok(PNG, png(&px, all, film::HEIGHT, ExtendedColorType::Rgb8)?)
+            }
+            // Starts film number `n`. Number 0 starts a new list.
+            (true, "pillow/film") => {
+                let mut q = numbers(query)?;
+                let mut get = |k| take(&mut q, k).ok_or_else(bad_picture);
+                let (n, frames, speed) = (get("n")? as usize, get("frames")? as usize, get("speed")?);
+                self.films.truncate(n);
+                if self.films.len() != n || n > sets::MAX {
+                    return Err(bad_picture());
+                }
+                let film = Film::new(frames, speed as f32)?;
+                let width = film.width();
+                self.films.push((film, 0));
+                say(json!({ "width": width }))
+            }
+            // The next pages of the last film.
+            (true, "pillow/page") => {
+                let (film, done) = self.films.last_mut().ok_or_else(bad_picture)?;
+                let (sheet, w) = (picture(body)?, film.width());
+                let all = sheet.width() as usize;
+                if all == 0 || all % w != 0 || sheet.height() as usize != film::HEIGHT {
+                    return Err(bad_picture());
+                }
+                for k in 0..all / w {
+                    let page: Vec<u8> = sheet.chunks_exact(all * 3).flat_map(|line| &line[k * w * 3..(k + 1) * w * 3]).copied().collect();
+                    film.set_page(*done, &page)?;
+                    *done += 1;
+                }
+                ok(JSON, b"{}".to_vec())
+            }
             (true, "pillow/apply") => {
                 let (list, rest): (Vec<_>, Vec<_>) = query.split('&').partition(|p| p.starts_with("pictures="));
-                let pictures = pairs(&list.join("&")).first().map(|p| pillow_pictures(&p.1, body)).transpose()?;
+                let films = std::mem::take(&mut self.films);
+                let pictures = pairs(&list.join("&")).first().map(|p| pillow_pictures(&p.1, body, &films)).transpose()?;
+                drop(films);
                 let mut v = numbers(&rest.join("&"))?;
                 let [rigid, worn, random, random_worn] =
                     ["rigid", "rigidWorn", "random", "randomWorn"].map(|k| take(&mut v, k).map(|x| x > 0.5));
@@ -257,7 +329,17 @@ impl Studio {
                 let px: Vec<u8> = phone::smudge()?.into_iter().flat_map(|a| [255, 255, 255, a]).collect();
                 ok(PNG, png(&px, CELL_W, CELL_H, ExtendedColorType::Rgba8)?)
             }
-            (true, "phone/draft") => self.draft_phone(query, body),
+            // Row `n` of the pictures of the next draft. Row 0 starts again.
+            (true, "phone/row") => {
+                let (n, row) = (set_number(query)?, picture(body)?);
+                self.rows.truncate(n);
+                if self.rows.len() != n || n >= SCREENS * phone::MAX_FRAMES / SHEET {
+                    return Err(bad_picture());
+                }
+                self.rows.push(row);
+                ok(JSON, b"{}".to_vec())
+            }
+            (true, "phone/draft") => self.draft_phone(query),
             (true, "phone/apply") => self.apply_phone(query),
             (true, "phone/reset") => {
                 self.phone()?.reset()?;
@@ -279,8 +361,8 @@ impl Studio {
         say(self.state("phone"))
     }
 
-    /// Reads one edited set. Draft 0 starts a new list.
-    fn draft_phone(&mut self, query: &str, body: &[u8]) -> Result<Reply> {
+    /// Makes one edited set of the rows sent before. Draft 0 starts a new list.
+    fn draft_phone(&mut self, query: &str) -> Result<Reply> {
         let q = pairs(query);
         let get = |k: &str| q.iter().find(|p| p.0 == k).map(|p| p.1.as_str()).ok_or_else(bad_picture);
         let speed = get("speed")?.parse().map_err(|_| bad_picture())?;
@@ -289,7 +371,7 @@ impl Studio {
         let mut screens: [Option<Vec<Vec<u8>>>; SCREENS] = Default::default();
         let list = get("screens")?; // "1:24,3:1"
         if !list.is_empty() {
-            let sheet = picture(body)?;
+            let rows = std::mem::take(&mut self.rows);
             let mut n = 0;
             for part in list.split(',') {
                 let (name, count) = part.split_once(':').ok_or_else(bad_picture)?;
@@ -298,11 +380,11 @@ impl Studio {
                 let slot = name.checked_sub(1).and_then(|i| screens.get_mut(i)).ok_or_else(bad_picture)?;
                 let mut own = Vec::new();
                 for _ in 0..count.min(phone::MAX_FRAMES) {
-                    let (x, y) = ((n % SHEET * CELL_W) as u32, (n / SHEET * CELL_H) as u32);
-                    if x + CELL_W as u32 > sheet.width() || y + CELL_H as u32 > sheet.height() {
+                    let (x, row) = ((n % SHEET * CELL_W) as u32, rows.get(n / SHEET).ok_or_else(bad_picture)?);
+                    if x + CELL_W as u32 > row.width() || row.height() != CELL_H as u32 {
                         return Err(bad_picture());
                     }
-                    own.push(image::imageops::crop_imm(&sheet, x, y, CELL_W as u32, CELL_H as u32).to_image().into_raw());
+                    own.push(image::imageops::crop_imm(row, x, 0, CELL_W as u32, CELL_H as u32).to_image().into_raw());
                     n += 1;
                 }
                 *slot = Some(own);
@@ -350,6 +432,10 @@ impl Studio {
             "/style.css" => (CSS, include_str!("../web/style.css")),
             "/phone.css" => (CSS, include_str!("../web/phone.css")),
             "/common.js" => (JS, include_str!("../web/common.js")),
+            "/originals.js" => (JS, include_str!("../web/originals.js")),
+            "/film.css" => (CSS, include_str!("../web/film.css")),
+            "/film.js" => (JS, include_str!("../web/film.js")),
+            "/mp4.js" => (JS, include_str!("../web/mp4.js")),
             "/glass.js" => (JS, include_str!("../web/glass.js")),
             "/model.js" => (JS, include_str!("../web/model.js")),
             "/pillow.js" => (JS, include_str!("../web/pillow.js")),

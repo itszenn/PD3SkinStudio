@@ -74,6 +74,13 @@ enum Param {
     Missing,
 }
 
+/// Whether the mod with the material is in a `Paks` folder. `None` when there is no such folder.
+pub fn master(paks: &Path) -> Option<bool> {
+    // The game's own files sit directly in Paks and are not looked at.
+    let mods = std::fs::read_dir(paks).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir());
+    Some(mods.into_iter().any(|d| !walk(&d, 6, &|p| has_ext(p, "utoc") && packages(p).contains(&MASTER)).is_empty()))
+}
+
 struct Container {
     store: Store,
     atlas_id: usize,
@@ -264,7 +271,8 @@ impl Container {
 
     fn settings(&self) -> Value {
         let speed = (self.param("ReplaySpeed") as f64 * 1000.0).round() / 1000.0;
-        json!({ "speed": speed, "frames": self.frames, "gloss": self.gloss() })
+        let print = blake3::hash(&self.atlas[self.start..self.atlas.len() - 28]).to_hex()[..32].to_string();
+        json!({ "speed": speed, "frames": self.frames, "gloss": self.gloss(), "print": print })
     }
 
     fn gloss(&self) -> bool {
@@ -516,10 +524,7 @@ impl Mod {
 
     /// Whether the mod that draws the animation is installed. Unknown outside the game folder.
     fn master(&self) -> Option<bool> {
-        let paks = self.base.ancestors().find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("paks")))?;
-        // The game's own files sit directly in Paks and are not looked at.
-        let mods = std::fs::read_dir(paks).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir());
-        Some(mods.into_iter().any(|d| !walk(&d, 6, &|p| has_ext(p, "utoc") && packages(p).contains(&MASTER)).is_empty()))
+        master(self.base.ancestors().find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("paks")))?)
     }
 
     pub fn state(&self) -> Result<Value> {

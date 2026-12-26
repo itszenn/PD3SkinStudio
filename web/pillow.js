@@ -5,12 +5,21 @@ const PLAIN = { width: 1, thickness: 1, flat: 0 }, CLEAR = { width: 1.3, thickne
 const LENGTH = { worn: 100, world: 110, fp: 100 }; // original length in cm
 const crop = $("crop").getContext("2d"), atlas = new OffscreenCanvas(1024, 1024), ag = atlas.getContext("2d");
 // A set is a front and a back. `from` is its number in the mod, or null for a new one.
-let sets = [], current = 0, applied = 1;
+// It is a film when one of them has several frames. unread: a film of the mod whose pages were not read yet.
+let sets = [], current = 0, applied = 1, recipes = new Map(); // recipes: by the print of a set
+const IDS = Object.keys(NAMES), PAGE = 672, PAGES = 8; // part of the texture that is on a page of a film, pages sent at once
+const START = 48; // frames of a new film
+let speed = 1, frames = START, clock = 0, playing = true, live = null, ready = false; // of the open set
+const parts = () => faces, largest = () => [1920, 1e8 / frames]; // for film.js; many large frames would use too much memory
+const inUse = () => sets.flatMap(s => [s.faces, s.saved]).flatMap(f => IDS.map(id => f[id]?.source));
 let faces = {}, saved = {}, active = "front", tab = "front", sizes = {}, shape = { ...PLAIN }, rigid = false, rigidWorn = false, random = false, randomWorn = false, shown = "worn", pending = false, modState = {};
 
 const widened = () => modState.shape && Math.abs(shape.width - modState.shape.width) > .001;
 const reshaped = () => Object.keys(shape).some(k => Math.abs(shape[k] - modState.shape[k]) > .001);
-const rearranged = () => sets.length !== applied || sets.some((s, i) => s.from !== i || s.dirty);
+const isFilm = s => !!s && (s.unread || IDS.some(id => s.faces[id].frames.length > 1));
+const stash = () => { if (sets[current]) Object.assign(sets[current], { speed, frames }); };
+const paced = s => isFilm(s) && s.speed !== s.savedSpeed; // only its speed is new
+const rearranged = () => { stash(); return sets.length !== applied || sets.some((s, i) => s.from !== i || s.dirty || paced(s)); };
 const resized = () => reshaped() || rigid !== !!modState.rigid || rigidWorn !== !!modState.rigidWorn || random !== !!modState.random || randomWorn !== !!modState.randomWorn || Object.keys(sizes).some(k => Math.abs(sizes[k] - modState.scales[k]) > .001);
 
 /* ---------- drawing a side ---------- */
@@ -29,21 +38,27 @@ function containZoom(f) {
 function place(f) {
   if (f.auto) { f.x = 0; f.y = Math.max(0, (f.img.height * coverScale(f) - H) / 2); }
 }
-function paint(g, f) {
+const now = () => Math.floor(clock * frames) % frames;
+function paint(g, f, n = now(), count = frames) {
   place(f);
+  const img = f.frames[Math.floor(n * f.frames.length / count)] || f.img; // spread over all frames
   g.save();
   g.beginPath(); g.rect(0, 0, VW, H); g.clip();
   g.fillStyle = f.bg; g.fillRect(0, 0, VW, H);
   g.imageSmoothingQuality = "high";
   g.translate(VW / 2 + f.x, H / 2 + f.y); g.rotate(f.rot * Math.PI / 180);
   const k = coverScale(f) * f.zoom; g.scale(f.flip ? -k : k, k);
-  g.drawImage(f.img, -f.img.width / 2, -f.img.height / 2);
+  if (f.light !== 1) g.filter = `brightness(${f.light})`;
+  g.drawImage(img, -img.width / 2, -img.height / 2);
   g.restore();
 }
-function compose() {
-  ag.fillStyle = faces.back.bg; ag.fillRect(0, 0, 1024, 1024);
-  ag.save(); ag.translate(2 * W, H); ag.rotate(Math.PI); ag.scale(W / VW, 1); paint(ag, faces.back); ag.restore();
-  ag.save(); ag.scale(W / VW, 1); paint(ag, faces.front); ag.restore();
+// While a part is being chosen, the picture under the pointer is shown.
+const shownFace = side => live?.id === side ? { ...faces[side], img: live.img, frames: [live.img] } : faces[side];
+function compose(n, count) {
+  const front = shownFace("front"), back = shownFace("back");
+  ag.fillStyle = back.bg; ag.fillRect(0, 0, 1024, 1024);
+  ag.save(); ag.translate(2 * W, H); ag.rotate(Math.PI); ag.scale(W / VW, 1); paint(ag, back, n, count); ag.restore();
+  ag.save(); ag.scale(W / VW, 1); paint(ag, front, n, count); ag.restore();
   ag.imageSmoothingEnabled = false; // stretch the last column over the seam
   ag.drawImage(atlas, 2 * W - 1, 0, 1, H, 2 * W, 0, EDGE - 2 * W, H);
   ag.imageSmoothingEnabled = true;
@@ -53,15 +68,28 @@ function average(img) {
   g.imageSmoothingQuality = "high"; g.drawImage(img, 0, 0, 1, 1);
   return "#" + [...g.getImageData(0, 0, 1, 1).data].slice(0, 3).map(v => Math.round(v * .6).toString(16).padStart(2, "0")).join("");
 }
-const makeFace = img => ({ img, x: 0, y: 0, zoom: 1, rot: 0, flip: false, auto: true, bg: average(img) });
+// source: the opened video or GIF; clip: the part of it that is used, in seconds
+const makeFace = img => ({ img, frames: [img], seconds: 0, source: null, clip: null, x: 0, y: 0, zoom: 1, rot: 0, flip: false, auto: true, bg: average(img), light: 1, origin: null });
+const LOOK = ["x", "y", "zoom", "rot", "flip", "auto", "bg", "light"];
 
 function render() {
   if (pending || !faces.front) return;
   pending = true;
-  requestAnimationFrame(() => { pending = false;
-    if (tab === "size") { const w = VW; VW = W; compose(); Pillow.texture(atlas, 1); VW = w; }
-    layout(); paint(crop, faces[active]); compose(); Pillow.texture(atlas); thumb(current); sync();
-  });
+  requestAnimationFrame(() => { pending = false; if (faces.front) { sync(); layout(); draw(); thumb(current); } });
+}
+function draw() {
+  if (tab === "size") { const w = VW; VW = W; compose(); Pillow.texture(atlas, 1); VW = w; }
+  paint(crop, shownFace(active)); compose(); Pillow.texture(atlas);
+}
+let before = 0, drawn = null;
+function loop(t) {
+  if (t - before >= STEP) {
+    if (playing && isFilm(sets[current]) && watched()) clock = (clock + Math.min(t - before, 100) / 1000 * speed) % 1; // speed 1 is one loop a second
+    before = t; playhead();
+  }
+  const picture = live?.img || now();
+  if (faces.front && picture !== drawn && !pending) { drawn = picture; draw(); }
+  requestAnimationFrame(loop);
 }
 function layout() { // gives the edit area the real proportions of the pillow
   const c = $("crop"), box = document.querySelector(".work"), w = Math.round(VW);
@@ -75,10 +103,11 @@ function thumb(i) {
   const c = $("setList").children[i]?.firstElementChild;
   if (!c) return;
   const g = c.getContext("2d"), f = sets[i].faces.front, s = new OffscreenCanvas(Math.round(VW), H);
-  paint(s.getContext("2d"), f); g.imageSmoothingQuality = "high";
+  paint(s.getContext("2d"), f, 0); g.imageSmoothingQuality = "high";
   g.drawImage(s, 0, 0, s.width, s.width * c.height / c.width, 0, 0, c.width, c.height);
 }
 function listSets() {
+  const x = $("setList").scrollLeft;
   $("setList").replaceChildren(...sets.map((s, i) => {
     const b = document.createElement("button"), c = document.createElement("canvas"), n = document.createElement("span");
     c.width = 84; c.height = 100; n.textContent = i + 1; b.append(c, n);
@@ -86,17 +115,73 @@ function listSets() {
     return b;
   }));
   sets.forEach((s, i) => thumb(i));
-  $("setList").children[current]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  $("setList").scrollLeft = x; reveal(current);
 }
 function showSet(i) {
-  current = i; ({ faces, saved } = sets[i]);
-  listSets(); select(tab);
+  const old = sets[current], s = sets[i];
+  if (old && old !== s) { if (ready) stash(); rest(old); }
+  for (const id of IDS) stop(id);
+  current = i; ({ faces, saved, speed, frames } = s); ready = true; clock = 0; live = filmOf = null;
+  wake(s); listSets(); select(tab); tidy();
 }
+// Films take much memory, and those in the mod can be read again.
+function rest(s) {
+  if (!isFilm(s) || s.from === null || s.dirty || s.waking || IDS.some(id => s.faces[id].source && !recipes.get(s.print)?.[id])) return;
+  for (const f of [...Object.values(s.faces), ...Object.values(s.saved)]) { f.frames = [f.img]; f.source = null; }
+  s.unread = true; s.recipe = recipes.get(s.print) || null;
+}
+// Opens the files a set from the mod was made of, so it can be adjusted without loss. It looks the same.
+function wake(s) {
+  return s.waking ||= (s.recipe || s.unread) && (async () => {
+    const lost = [], done = new Map(); // both sides can use the same part of a file
+    for (const side of IDS) {
+      const r = s.recipe?.[side]; if (!r) { lost.push(side); continue; }
+      try {
+        const key = r.id + JSON.stringify(r.clip || null);
+        if (!done.has(key)) done.set(key, await original(r, s.frames));
+        const face = { ...makeFace(done.get(key).frames[0]), ...done.get(key), ...Object.fromEntries(LOOK.map(k => [k, r[k]])) };
+        s.faces[side] = face; s.saved[side] = { ...face };
+      } catch { lost.push(side); toast(`The original picture of set ${sets.indexOf(s) + 1} could not be opened. Please add it again.`, true); }
+    }
+    try { if (s.unread && lost.length) await readFilm(s, lost); s.unread = false; } catch (e) { toast(e.message, true); }
+    s.recipe = s.waking = null;
+    if (sets[current] === s) { if (s.faces[active].source) showFilm(); drawn = null; render(); wall(); }
+  })();
+}
+async function original(r, count) {
+  if (!r.clip) return { frames: [await decode(await Originals.file(r.id))], origin: { id: r.id } };
+  let source = [...sources].find(x => x.origin?.id === r.id);
+  if (!source) {
+    source = await openFile(await Originals.file(r.id)); source.origin = { id: r.id };
+    source.view = clamp(r.clip.start + r.clip.length / 2 - source.span / 2, 0, source.duration - source.span);
+  }
+  const frames = await take(source, r.clip, undefined, count);
+  if (!source.strip) films(source);
+  return { frames, seconds: r.clip.length, source, clip: r.clip, origin: source.origin };
+}
+// Gets the sides of a film from the mod itself.
+async function readFilm(s, sides) {
+  const lists = Object.fromEntries(sides.map(id => [id, []])), at = { front: 0, back: W };
+  for (let n = 0; n < s.frames; n += PAGES) {
+    const sheet = await createImageBitmap(await api(`pages?n=${s.from}&from=${n}&to=${n + PAGES}`)), count = Math.min(PAGES, s.frames - n), w = sheet.width / count;
+    for (let k = 0; k < count; k++) for (const id of sides) lists[id].push(side(sheet, k * w + at[id] * w / PAGE, W * w / PAGE, id === "back"));
+    sheet.close();
+    if (sets[current] === s) $("info").textContent = `Reading the film… ${Math.round((n + count) / s.frames * 100)}%`;
+  }
+  for (const id of sides) { s.faces[id] = { ...makeFace(lists[id][0]), frames: lists[id] }; s.saved[id] = { ...s.faces[id] }; }
+}
+// One side of a pillow texture as a picture.
+function side(tex, x, width, turn) {
+  const w = Math.round(W * modState.shape.width), c = new OffscreenCanvas(w, H), g = c.getContext("2d");
+  if (turn) { g.translate(w, H); g.rotate(Math.PI); }
+  g.drawImage(tex, x, 0, width, H, 0, 0, w, H); return c;
+}
+const waking = () => !!sets[current]?.waking; // for a moment only
 const touch = () => { sets[current].dirty = true; };
-const remember = s => { s.saved.front = { ...s.faces.front }; s.saved.back = { ...s.faces.back }; s.dirty = false; };
+const remember = s => { s.saved.front = { ...s.faces.front }; s.saved.back = { ...s.faces.back }; s.dirty = false; s.savedSpeed = s.speed; };
 function plainSet() {
   const face = () => { const c = new OffscreenCanvas(W, H), g = c.getContext("2d"); g.fillStyle = "#e8e3da"; g.fillRect(0, 0, W, H); return { ...makeFace(c), bg: "#e8e3da" }; };
-  const s = { faces: { front: face(), back: face() }, saved: {}, from: null };
+  const s = { faces: { front: face(), back: face() }, saved: {}, from: null, speed: 1, frames: START };
   remember(s); s.dirty = true; return s;
 }
 const canRandom = () => typeof modState.random === "boolean"; // UE4SS is there
@@ -118,10 +203,20 @@ function sync() {
   const f = faces[active], ok = !!f;
   for (const b of document.querySelectorAll("button, input")) if (b.id !== "file" && !b.closest("dialog")) b.disabled = busy || (!ok && !b.closest("header, #setup"));
   $("reset-all").disabled = busy || modState.isDefault !== false || !modState.canReset;
-  $("apply").disabled = busy || !ok || !(rearranged() || resized());
+  $("apply").disabled = busy || !ok || cutting() || !(rearranged() || resized());
   if (!ok) return;
+  const film = isFilm(sets[current]), lost = film && !waking() && !f.source && f.frames.length > 1;
+  for (const b of $("setList").children) b.disabled = busy || cutting();
+  $("film").hidden = !film; showClip();
+  $("speed").value = speed; $("speedOut").textContent = speed.toFixed(2); $("frames").value = frames;
+  $("speed").disabled = busy || waking(); $("frames").disabled = $("copy").disabled = busy || waking() || cutting(); $("match").disabled = busy || waking() || cutting() || !f.seconds;
+  $("play").textContent = playing ? "Pause preview" : "Play preview"; $("play").setAttribute("aria-pressed", playing);
+  $("master").hidden = modState.master !== false || !sets.some(isFilm);
+  $("lower").hidden = tab === "size" || !film && $("master").hidden;
+  if (!waking()) $("info").textContent = f.seconds ? `${f.seconds.toFixed(1)} seconds of ${f.source.kind}, split into ${frames} frames.` + (frames / f.seconds < 8 ? " Choose more frames or a shorter part for smoother motion." : "")
+    : lost ? "This is what the mod shows now." : `${NAMES[active]} is a still picture.`;
   const slide = (id, v) => { const e = $(id); e.value = v; e.style.setProperty("--p", (e.value - e.min) / (e.max - e.min) * 100 + "%"); };
-  slide("zoom", Math.log(f.zoom)); slide("rot", f.rot);
+  slide("speed", speed); slide("zoom", Math.log(f.zoom)); slide("rot", f.rot); slide("light", f.light); $("lightOut").textContent = Math.round(f.light * 100) + "%";
   $("zoomOut").textContent = Math.round(f.zoom * 100) + "%"; $("rotOut").textContent = f.rot + "°";
   for (const k in LENGTH) {
     const v = sizes[k] ?? 1; slide(k, v); $(k).disabled = busy || !(k in sizes);
@@ -137,16 +232,16 @@ function sync() {
   }
   $("preset").disabled = $("width").disabled;
   $("sizeReset").disabled = busy || !(Object.values(sizes).some(v => v !== 1) || Object.keys(PLAIN).some(k => shape[k] !== PLAIN[k]) || rigid || rigidWorn || random || randomWorn);
-  $("addSet").disabled = busy || !canRandom() || sets.length >= modState.most;
+  $("addSet").disabled = busy || cutting() || !canRandom() || sets.length >= modState.most;
   $("addSet").title = !canRandom() ? "Needs UE4SS in the game folder." : sets.length >= modState.most ? `Up to ${modState.most} sets` : "Add a picture set";
-  $("removeSet").disabled = busy || sets.length < 2;
+  $("removeSet").disabled = busy || cutting() || sets.length < 2;
   $("setHint").textContent = sets.length > 1 ? "New bags show the sets in order, then start again at set 1. Your own first-person view shows set 1."
     : canRandom() ? "Press + to add more pictures. New bags then show the sets in order." : "More picture sets need UE4SS in the game folder.";
   $("bg").value = f.bg; $("flip").setAttribute("aria-pressed", f.flip);
-  $("copy").textContent = active === "front" ? "Use on back too" : "Use on front too";
+  $("copy").textContent = active === "front" ? "Copy to back" : "Copy to front"; $("copy").title = "Use this picture on the other side too.";
 }
 function edit(change) {
-  if (!faces[active] || busy) return;
+  if (!faces[active] || busy || waking()) return;
   if (!("auto" in change) && ["x", "y", "zoom", "rot"].some(k => k in change)) change.auto = false;
   Object.assign(faces[active], change); touch(); render(); wall();
 }
@@ -167,49 +262,70 @@ async function loadMod(state) {
   modState = state;
   $("folderName").textContent = state.folder ? last(state.folder) : ""; $("folder").title = state.folder || "Choose the mod folder";
   setup(state); $("loader").hidden = state.loader !== false;
-  faces = {}; sets = []; current = 0; applied = state.pictures; sizes = { ...modState.scales }; rigid = !!modState.rigid; rigidWorn = !!modState.rigidWorn; random = !!modState.random; randomWorn = !!modState.randomWorn;
+  faces = {}; sets = []; current = 0; ready = false; live = null; for (const id of IDS) stop(id); applied = state.pictures; sizes = { ...modState.scales }; rigid = !!modState.rigid; rigidWorn = !!modState.rigidWorn; random = !!modState.random; randomWorn = !!modState.randomWorn;
   $("setList").replaceChildren();
   sync();
   if (state.missing) return;
   Pillow.load(await api("mesh"));
-  const textures = await Promise.all(Array.from({ length: applied }, async (_, n) => createImageBitmap(await api("texture?n=" + n))));
+  recipes = await Originals.recall();
+  const textures = await Promise.all(Array.from({ length: applied }, async (_, n) => createImageBitmap(await api(state.films[n] ? `pages?n=${n}&from=0&to=1` : "texture?n=" + n))));
   setShape(modState.shape);
-  const cut = (tex, x, turn) => {
-    const w = Math.round(VW), c = new OffscreenCanvas(w, H), g = c.getContext("2d");
-    if (turn) { g.translate(w, H); g.rotate(Math.PI); }
-    g.drawImage(tex, x, 0, W, H, 0, 0, w, H); return c;
-  };
   sets = textures.map((tex, from) => {
-    const s = { faces: { front: makeFace(cut(tex, 0)), back: makeFace(cut(tex, W, true)) }, saved: {}, from };
+    const film = state.films[from], print = state.prints[from], w = film ? W * tex.width / PAGE : W;
+    const s = { faces: { front: makeFace(side(tex, 0, w)), back: makeFace(side(tex, w, w, true)) }, saved: {}, from, print, recipe: recipes.get(print) || null,
+      unread: !!film, speed: film?.speed ?? 1, frames: film?.frames ?? START };
     remember(s); return s;
   });
   showSet(0);
 }
-async function openImage(file) {
-  if (!file || busy || !faces.front) return;
-  if (!file.type.startsWith("image/")) return toast("Only picture files can be used.", true);
-  let img;
-  try { img = await createImageBitmap(file); } catch { return toast("This picture cannot be opened. Please use a PNG, JPG or WebP file.", true); }
-  const max = 4096, k = max / Math.max(img.width, img.height);
-  if (k < 1) img = await createImageBitmap(img, { resizeWidth: Math.max(1, Math.round(img.width * k)), resizeHeight: Math.max(1, Math.round(img.height * k)), resizeQuality: "high" });
-  faces[active] = makeFace(img); touch(); select(active);
+async function decode(file) {
+  const img = await createImageBitmap(file), max = 4096, k = max / Math.max(img.width, img.height);
+  return k < 1 ? createImageBitmap(img, { resizeWidth: Math.max(1, Math.round(img.width * k)), resizeHeight: Math.max(1, Math.round(img.height * k)), resizeQuality: "high" }) : img;
+}
+async function put(file) {
+  if (!file || !faces.front || waking()) return;
+  await task($("open"), "Reading…", async () => {
+    const id = active, was = isFilm(sets[current]);
+    let face;
+    try {
+      const source = await openFile(file), from = origin(file);
+      if (source) {
+        source.origin = from;
+        const clip = { start: 0, length: Math.min(source.first, source.duration) }, list = await take(source, clip);
+        face = { ...makeFace(list[0]), frames: list, seconds: clip.length, source, clip };
+      } else face = makeFace(await decode(file));
+      face.origin = from;
+    } catch {
+      tidy();
+      throw new Error(isVideo(file) ? "This video cannot be opened. Please use an MP4 (H.264) or WebM video." : "This file cannot be opened. Please use a PNG, JPG, GIF or WebP picture, or an MP4 or WebM video.");
+    }
+    stop(id); faces[id] = face; clock = 0; drawn = null; touch(); tidy();
+    if (face.source) {
+      // The speed is shared, so it only follows this file when the other side does not need it.
+      if (!was || !IDS.some(k => k !== id && faces[k].seconds)) speed = natural(face);
+      films(face.source);
+    }
+    select(active);
+  });
 }
 
 /* ---------- controls ---------- */
 $("open").onclick = () => $("file").click();
-$("file").onchange = e => { openImage(e.target.files[0]); e.target.value = ""; };
+$("file").onchange = e => { put(e.target.files[0]); e.target.value = ""; };
 for (const n of TABS) {
   $("tab-" + n).onclick = () => select(n);
   $("tab-" + n).onkeydown = e => { if (/^Arrow(Left|Right)$/.test(e.key)) { const o = TABS[(TABS.indexOf(n) + (e.key === "ArrowRight" ? 1 : 2)) % 3]; select(o); $("tab-" + o).focus(); } };
 }
 $("zoom").oninput = e => edit({ zoom: Math.exp(+e.target.value) });
 $("rot").oninput = e => edit({ rot: +e.target.value });
+$("light").oninput = e => edit({ light: +e.target.value });
 $("cover").onclick = () => edit({ zoom: 1, x: 0, y: 0, auto: faces[active].rot === 0 });
 $("contain").onclick = () => edit({ zoom: containZoom(faces[active]), x: 0, y: 0 });
 $("turn").onclick = () => edit({ rot: (faces[active].rot + 270) % 360 - 180 });
 $("flip").onclick = () => edit({ flip: !faces[active].flip });
 $("bg").oninput = e => edit({ bg: e.target.value });
 $("copy").onclick = () => {
+  if (waking()) return;
   const to = active === "front" ? "back" : "front";
   faces[to] = { ...faces[active] }; touch(); render(); toast(`${NAMES[to]} now has the same picture.`);
 };
@@ -232,11 +348,26 @@ $("preset").onclick = () => { setShape(CLEAR); render(); sync(); };
 $("random").onchange = e => { random = e.target.checked; sync(); };
 $("randomWorn").onchange = e => { randomWorn = e.target.checked; sync(); };
 $("sizeReset").onclick = () => { for (const k in sizes) sizes[k] = 1; rigid = rigidWorn = random = randomWorn = false; Pillow.compare(1); setShape(PLAIN); render(); sync(); };
-$("reset").onclick = () => edit({ ...saved[active] });
+$("reset").onclick = () => { if (busy || waking()) return; stop(active); edit({ ...saved[active] }); tidy(); };
+$("play").onclick = () => { playing = !playing; sync(); };
+$("speed").oninput = e => { speed = +e.target.value; sync(); };
+$("match").onclick = () => { speed = natural(faces[active]); sync(); };
+$("frames").onchange = e => {
+  frames = +e.target.value;
+  task($("open"), "Reading…", async () => { // split the films again, each one once
+    const done = new Map();
+    for (const id of IDS) {
+      const f = faces[id]; if (!f.seconds) continue;
+      if (!done.has(f.frames)) done.set(f.frames, await take(f.source, f.clip));
+      faces[id] = { ...f, img: done.get(f.frames)[0], frames: done.get(f.frames) };
+    }
+    touch(); drawn = null; render();
+  });
+};
 
 $("addSet").onclick = () => { sets.push(plainSet()); showSet(sets.length - 1); toast(`Set ${sets.length} added. Choose its pictures.`); };
 $("removeSet").onclick = () => {
-  const n = current + 1; sets.splice(current, 1); showSet(Math.min(current, sets.length - 1)); toast(`Set ${n} removed. Apply to keep the change.`);
+  const n = current + 1; sets.splice(current, 1); ready = false; showSet(Math.min(current, sets.length - 1)); toast(`Set ${n} removed. Apply to keep the change.`);
 };
 
 const pad = $("crop"); let drag = null;
@@ -264,30 +395,56 @@ const files = e => [...(e.dataTransfer?.types || [])].includes("Files");
 addEventListener("dragenter", e => { if (files(e)) { depth++; $("drop").firstElementChild.textContent = `Drop on ${NAMES[active].toLowerCase()}`; $("drop").classList.add("on"); } });
 addEventListener("dragleave", e => { if (files(e) && --depth <= 0) { depth = 0; $("drop").classList.remove("on"); } });
 addEventListener("dragover", e => e.preventDefault());
-addEventListener("drop", e => { e.preventDefault(); depth = 0; $("drop").classList.remove("on"); openImage(e.dataTransfer.files[0]); });
-addEventListener("paste", e => { const f = [...e.clipboardData.files][0]; if (f) openImage(f); });
+addEventListener("drop", e => { e.preventDefault(); depth = 0; $("drop").classList.remove("on"); put(e.dataTransfer.files[0]); });
+addEventListener("paste", e => { put([...e.clipboardData.files].find(f => f.type.startsWith("image/") || isVideo(f))); });
 
 /* ---------- saving ---------- */
-const png = () => { compose(); return atlas.convertToBlob({ type: "image/png" }); };
+const NOTE = ["clip", ...LOOK];
+const png = n => { compose(n); return atlas.convertToBlob({ type: "image/png" }); };
 async function pictures() { // which pictures stay, and the new ones
-  const list = [], blobs = [], all = widened();
+  const list = [], blobs = [], all = widened(); let count = 0;
   for (const s of sets) {
     // An unchanged picture is not sent, so it is not compressed a second time.
-    if (s.from !== null && !s.dirty && !all) { list.push("k" + s.from); continue; }
-    faces = s.faces; const b = await png(); list.push("n" + b.size); blobs.push(b);
+    if (s.from !== null && !s.dirty && !all) { list.push(paced(s) ? `s${s.from}:${s.speed}` : "k" + s.from); continue; }
+    await wake(s); faces = s.faces;
+    if (isFilm(s)) { await sendFilm(s, count); list.push("f" + count++); if (s !== sets[current]) rest(s); continue; }
+    const b = await png(); list.push("n" + b.size); blobs.push(b);
   }
-  faces = sets[current].faces; compose();
+  faces = sets[current].faces; compose(); drawn = null;
   return [list.join(), blobs.length ? new Blob(blobs) : ""];
 }
+async function sendFilm(s, n) {
+  const { width } = await api(`film?n=${n}&frames=${s.frames}&speed=${s.speed}`, ""); let sent = null;
+  for (let from = 0; from < s.frames; from += PAGES) {
+    const count = Math.min(PAGES, s.frames - from), c = new OffscreenCanvas(width * count, H), g = c.getContext("2d");
+    g.imageSmoothingQuality = "high";
+    for (let k = 0; k < count; k++) { compose(from + k, s.frames); g.drawImage(atlas, 0, 0, PAGE, H, k * width, 0, width, H); }
+    const px = raw(c); await sent; sent = api("page", px); sent.catch(() => {}); // the next ones are drawn meanwhile
+    $("apply").textContent = `Applying… ${Math.round((from + count) / s.frames * 100)}%`;
+  }
+  await sent;
+}
 $("apply").onclick = e => task(e.target, "Applying…", async () => {
+  await sets[current].waking; stash(); live = null;
   const [list, body] = await pictures();
   modState = await api("apply?" + new URLSearchParams({ ...sizes, ...shape, rigid: +rigid, rigidWorn: +rigidWorn, random: +random, randomWorn: +randomWorn, pictures: list }), body);
   sizes = { ...modState.scales };
-  applied = sets.length; sets.forEach((s, i) => { remember(s); s.from = i; });
-  toast("Applied. Restart the game to see it.");
+  applied = sets.length;
+  const notes = new Map(), blobs = new Map();
+  sets.forEach((s, i) => {
+    remember(s); s.from = i;
+    const note = s.recipe || Object.fromEntries(IDS.map(id => [id, made(s.faces[id], NOTE)]));
+    s.print = modState.prints[i];
+    for (const f of Object.values(s.faces)) if (f.origin?.blob) blobs.set(f.origin.id, f.origin.blob);
+    if (Object.values(note).some(Boolean)) notes.set(modState.prints[i], note);
+  });
+  recipes = notes;
+  let kept = true; try { await Originals.keep(modState.folder, notes, blobs); } catch { kept = false; recipes = new Map(); }
+  sets.forEach((s, i) => { if (i !== current) rest(s); }); tidy();
+  toast(kept ? "Applied. Restart the game to see it." : NOT_KEPT, !kept);
 });
 $("export").onclick = e => task(e.target, "Saving…", async () => {
-  const r = await api("export", await png()); if (r.saved) toast("Saved as PNG.");
+  const r = await api("export", await png(now())); if (r.saved) toast("Saved as PNG.");
 });
 $("reset-all").onclick = () => $("confirm").showModal();
 $("confirm").onclose = () => {
@@ -302,4 +459,4 @@ $("search").onclick = () => task($("search"), "Searching…", async () => { cons
 $("install").onclick = () => task($("install"), "Adding…", async () => { await loadMod(await api("install", "")); toast("Added. Now choose a picture."); });
 
 sync();
-api("state").then(loadMod).catch(e => toast(e.message, true)).finally(() => sync());
+api("state").then(loadMod).catch(e => toast(e.message, true)).finally(() => { sync(); requestAnimationFrame(loop); });

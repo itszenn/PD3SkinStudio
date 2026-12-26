@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Pillow</title>
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="film.css">
 </head>
 <body data-editor="pillow">
 <div id="wall" aria-hidden="true"></div>
@@ -39,7 +40,11 @@
   </div>
   <p class="hint warn" id="loader" hidden>PDML (PAYDAY 3 Mod Loader) was not found next to this mod. The game needs it to show the pillow.</p>
   <div id="sets" role="group" aria-label="Picture sets">
-    <div id="setList"></div>
+    <div id="setBox">
+      <button id="setPrev" class="btn" aria-label="Show earlier sets" hidden>‹</button>
+      <div id="setList"></div>
+      <button id="setNext" class="btn" aria-label="Show later sets" hidden>›</button>
+    </div>
     <button id="addSet" class="btn" aria-label="Add a picture set">+</button>
     <button id="removeSet" class="btn">Remove</button>
     <p class="hint" id="setHint"></p>
@@ -47,10 +52,10 @@
   <div class="work">
     <canvas id="crop" width="324" height="1024" tabindex="0" aria-label="Picture position. Drag or use the arrow keys to move, scroll to zoom."></canvas>
     <div class="tools">
-      <button id="open" class="btn strong">Choose picture</button>
-      <p class="hint">You can also drop a picture here or paste it with Ctrl+V.</p>
+      <button id="open" class="btn strong" title="You can also drop a picture here or paste it with Ctrl+V.">Picture, GIF or video</button>
       <label>Size <output id="zoomOut"></output><input id="zoom" type="range" min="-1.4" max="1.8" step="0.01"></label>
       <label>Rotation <output id="rotOut"></output><input id="rot" type="range" min="-180" max="180" step="1"></label>
+      <label>Brightness <output id="lightOut"></output><input id="light" type="range" min="0.2" max="2" step="0.01"></label>
       <div class="row">
         <button id="cover" class="btn">Fill</button>
         <button id="contain" class="btn">Fit</button>
@@ -58,9 +63,39 @@
         <button id="flip" class="btn" aria-pressed="false">Mirror</button>
       </div>
       <label class="color">Background <input id="bg" type="color"></label>
-      <button id="copy" class="btn"></button>
-      <button id="reset" class="btn">Undo this side</button>
+      <div class="row">
+        <button id="copy" class="btn"></button>
+        <button id="reset" class="btn">Undo side</button>
+      </div>
     </div>
+  </div>
+  <div class="lower" id="lower">
+    <div id="clip" hidden>
+      <p class="times"><b id="range"></b><span id="picked"></span></p>
+      <div id="trim">
+        <canvas id="strip" width="928" height="112"></canvas>
+        <i class="dim" id="dimLeft"></i><i class="dim" id="dimRight"></i>
+        <div id="part">
+          <i data-part="move" role="slider" tabindex="0" aria-label="Move the part"></i>
+          <i data-part="start" role="slider" tabindex="0" aria-label="Start of the part"></i>
+          <i data-part="end" role="slider" tabindex="0" aria-label="End of the part"></i>
+          <i id="head"></i>
+        </div>
+      </div>
+      <div id="wholeBox"><canvas id="whole" width="928" height="56"></canvas><i id="spot"></i></div>
+      <p class="hint" id="how"></p>
+    </div>
+    <div id="film" hidden>
+      <p class="hint" id="info"></p>
+      <label>Speed <output id="speedOut"></output><input id="speed" type="range" min="0.1" max="6" step="0.01"></label>
+      <div class="row">
+        <button id="match" class="btn">Original speed</button>
+        <button id="play" class="btn" aria-pressed="true">Pause preview</button>
+      </div>
+      <label class="switch">Frames <select id="frames"><option>12</option><option>24</option><option>48</option><option>64</option><option>96</option><option>128</option></select></label>
+      <p class="hint">Speed and frames are shared by the front and the back of this set.</p>
+    </div>
+    <p class="hint warn" id="master" hidden>Moving pillows need the "Animated phone Master" mod, which was not found. Without it the pillow has no picture in the game.</p>
   </div>
   <div class="sizes" hidden>
     <button id="preset" class="btn strong">Show the picture better</button>
@@ -88,12 +123,15 @@
 
 <div id="toast" role="status" aria-live="polite"></div>
 <div id="drop" aria-hidden="true"><span></span></div>
-<input id="file" type="file" accept="image/*" hidden>
+<input id="file" type="file" accept="image/*,video/*,.mkv" hidden>
 <dialog id="confirm">
   <p>Go back to one plain pillow in the default shape and size? All pictures applied now will be lost.</p>
   <form method="dialog"><button class="btn" value="no">Cancel</button><button class="btn primary" value="yes">Reset</button></form>
 </dialog>
 <script src="common.js"></script>
+<script src="originals.js"></script>
+<script src="mp4.js"></script>
+<script src="film.js"></script>
 <script src="glass.js"></script>
 <script src="model.js"></script>
 <script src="pillow.js"></script>

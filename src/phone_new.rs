@@ -16,7 +16,7 @@ macro_rules! folder {
 }
 const ATLAS: &str = folder!("PGST_atlas");
 const SCREEN: &str = folder!("MI_PlayerPhoneScreen");
-const MASTER: &str = folder!("MM_AnimatedPhone");
+pub const MASTER: &str = folder!("MM_AnimatedPhone");
 
 pub const FOLDER: &str = "PD3SkinStudio_Phone";
 /// `_9_P` puts the mod above other phone mods, whose names end in `_P`.
@@ -29,7 +29,7 @@ pub fn paths(set: usize) -> [String; 2] {
     let end = if set == 0 { String::new() } else { char::from(b'A' + set as u8).to_string() };
     [ATLAS, SCREEN].map(|p| format!("{p}{end}"))
 }
-fn short(path: &str) -> &str {
+pub fn short(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or_default()
 }
 
@@ -73,7 +73,7 @@ pub fn atlas(set: usize) -> Vec<u8> {
 }
 
 /// Reference to a setting of the material, by name number.
-fn setting(name: u8) -> Vec<u8> {
+pub fn setting(name: u8) -> Vec<u8> {
     [&[0, 7, name, 0, 0, 0, 0, 0, 0, 0, 2][..], &[0xff; 4]].concat()
 }
 

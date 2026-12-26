@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phone</title>
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="film.css">
 <link rel="stylesheet" href="phone.css">
 </head>
 <body data-editor="phone">
@@ -36,7 +37,11 @@
 
 <main class="glass" data-radius="34">
   <div id="sets" role="group" aria-label="Picture sets">
-    <div id="setList"></div>
+    <div id="setBox">
+      <button id="setPrev" class="btn" aria-label="Show earlier sets" hidden>‹</button>
+      <div id="setList"></div>
+      <button id="setNext" class="btn" aria-label="Show later sets" hidden>›</button>
+    </div>
     <button id="addSet" class="btn" aria-label="Add a picture set">+</button>
     <button id="removeSet" class="btn">Remove</button>
     <p class="hint" id="setHint"></p>
@@ -54,6 +59,7 @@
       <button id="open" class="btn strong">Picture, GIF or video</button>
       <label>Size <output id="zoomOut"></output><input id="zoom" type="range" min="-2" max="2" step="0.01"></label>
       <label>Rotation <output id="rotOut"></output><input id="rot" type="range" min="-180" max="180" step="1"></label>
+      <label>Brightness <output id="lightOut"></output><input id="light" type="range" min="0.2" max="2" step="0.01"></label>
       <div class="row">
         <button id="cover" class="btn">Fill</button>
         <button id="contain" class="btn">Fit</button>
@@ -109,6 +115,9 @@
   <form method="dialog"><button class="btn" value="no">Cancel</button><button class="btn primary" value="yes">Reset</button></form>
 </dialog>
 <script src="common.js"></script>
+<script src="originals.js"></script>
+<script src="mp4.js"></script>
+<script src="film.js"></script>
 <script src="glass.js"></script>
 <script src="phone.js"></script>
 </body>
