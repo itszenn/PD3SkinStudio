@@ -1,5 +1,9 @@
 # PD3 Skin Studio
 
+![PD3 Skin Studio](docs/images/header.png)
+
+**[Download the latest version](https://github.com/itszenn/PD3SkinStudio/releases/latest)**
+
 Put your own pictures into PAYDAY 3: on a body pillow that replaces the loot bag, and on the animated phone screen.
 
 ## Pillow
@@ -17,6 +21,21 @@ Put your own pictures into PAYDAY 3: on a body pillow that replaces the loot bag
 - Position, size, rotation and brightness for each screen
 - 12 to 128 frames, adjustable speed, optional smudges and reflections
 - Optional: up to 6 picture sets; the next one is shown each time the phone is taken out (needs UE4SS)
+
+## Screenshots
+![Pillow and phone pictures](docs/images/1-main.png)
+
+![Moving pictures on all four phone screens](docs/images/2-phone-animation.gif)
+
+| Pillow front | Pillow back |
+|---|---|
+| ![Editing the front of the pillow](docs/images/3-pillow-front.png) | ![Editing the back of the pillow](docs/images/4-pillow-back.png) |
+
+| Pillow shape | Phone |
+|---|---|
+| ![Changing the shape of the pillow](docs/images/5-pillow-shape.png) | ![Editing the phone screens](docs/images/6-phone-editor.png) |
+
+The program windows are from version 1.0.0. Newer versions also have picture sets, brightness and moving pillows.
 
 ## What you need
 - Windows 10 or 11 (64-bit) with the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (part of Windows 11)
