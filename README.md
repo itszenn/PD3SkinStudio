@@ -27,15 +27,13 @@ Put your own pictures into PAYDAY 3: on a body pillow that replaces the loot bag
 
 ![Moving pictures on all four phone screens](docs/images/2-phone-animation.gif)
 
-| Pillow front | Pillow back |
+| Pillow, front and back | Moving pillow |
 |---|---|
-| ![Editing the front of the pillow](docs/images/3-pillow-front.png) | ![Editing the back of the pillow](docs/images/4-pillow-back.png) |
+| ![Editing the front and back of the pillow](docs/images/3-pillow.png) | ![A video on the pillow](docs/images/4-pillow-video.png) |
 
 | Pillow shape | Phone |
 |---|---|
 | ![Changing the shape of the pillow](docs/images/5-pillow-shape.png) | ![Editing the phone screens](docs/images/6-phone-editor.png) |
-
-The program windows are from version 1.0.0. Newer versions also have picture sets, brightness and moving pillows.
 
 ## What you need
 - Windows 10 or 11 (64-bit) with the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (part of Windows 11)
