@@ -27,6 +27,9 @@ pub const MAX_FRAMES: usize = LAYOUTS[LAYOUTS.len() - 1].0;
 /// Cells in a row of the pictures exchanged with the page.
 pub const SHEET: usize = 32;
 const GLOSS: f32 = 3.0;
+/// How dull the surface is without smudges. The picture glows only at 30% and the rest is reflected
+/// light, so with 0, a mirror, it is nearly black in dark places.
+pub const DULL: f32 = 0.9;
 const SAMPLE_SPEED: f32 = 0.5;
 const PARAMS: [&str; 6] = ["Columns", "Frames", "RefractionDepthBias", "ReplaySpeed", "Roughtness", "Rows"];
 
@@ -384,8 +387,8 @@ impl Container {
         for (k, v) in [("Columns", cols), ("Rows", rows), ("Frames", frames)] {
             self.set_param(k, v as f32)?;
         }
-        if gloss != (self.param("Roughtness") != 0.0) {
-            self.set_param("Roughtness", if gloss { GLOSS } else { 0.0 })?;
+        if !gloss || [0.0, DULL].contains(&self.param("Roughtness")) {
+            self.set_param("Roughtness", if gloss { GLOSS } else { DULL })?;
         }
         self.parse()
     }
@@ -477,7 +480,7 @@ impl Set {
         let mut c = Container::blank(set, sets)?;
         let (frames, cols, rows) = self.layout;
         c.replace(&self.px, cols, rows, self.format);
-        let gloss = if self.format == Format::Dxt5 { GLOSS } else { 0.0 };
+        let gloss = if self.format == Format::Dxt5 { GLOSS } else { DULL };
         for (k, v) in [("Columns", cols as f32), ("Rows", rows as f32), ("Frames", frames as f32), ("Roughtness", gloss)] {
             c.set_param(k, v)?;
         }
@@ -531,9 +534,12 @@ impl Mod {
         let store = Store::load(&self.base)?;
         let count = Container::sets(&store);
         let c = Container::parsed(store, 0)?;
-        let mut sets = vec![c.settings()];
+        let shiny = |c: &Container| !c.gloss() && c.param("Roughtness") == 0.0;
+        let (mut sets, mut mirror) = (vec![c.settings()], shiny(&c));
         for n in 1..count {
-            sets.push(self.set(n)?.settings());
+            let c = self.set(n)?;
+            mirror |= shiny(&c);
+            sets.push(c.settings());
         }
         let folder = self.base.parent().unwrap_or(&self.base);
         Ok(json!({
@@ -545,6 +551,7 @@ impl Mod {
             "frames": c.frames,
             "gloss": c.gloss(),
             "own": c.own(),
+            "mirror": c.own() && mirror, // made by an older version; applying again makes it dull
             "canReset": c.own() || !c.modified() || self.backup(&c).is_file(),
             "master": self.master(),
         }))

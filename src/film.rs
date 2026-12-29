@@ -6,6 +6,7 @@
 use crate::bc1;
 use crate::error::{Error, Result, err, fail};
 use crate::iostore::{f32_at, find, u32_at};
+use crate::phone::DULL;
 use crate::phone_new::{MASTER, screen, setting, short};
 use crate::zen::{Open, Package, script, wide};
 
@@ -18,8 +19,6 @@ pub const HEIGHT: usize = 1024;
 const SHOWN: usize = 672;
 /// Front and back together, on the picture.
 const SIDES: usize = 648;
-/// How dull the surface is. The phone has 0, which is glass.
-const DULL: f32 = 0.9;
 
 fn odd() -> Error {
     err("The moving picture of this pillow mod could not be read.")

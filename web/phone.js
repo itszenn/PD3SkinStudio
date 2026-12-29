@@ -70,7 +70,7 @@ const changed = id => ready && differs(screens[id], saved[id]);
 const fresh = (frames, seconds = 0, source = null, clip = null) => ({ frames, seconds, source, clip, x: 0, y: 0, scale: 1, rot: 0, flip: false, bg: "#000000", light: 1, origin: null, recipe: null });
 const waking = () => !!jobs[active]?.wake;
 function edit(patch) { if (!ready || busy || waking()) return; Object.assign(screens[active], patch); sync(); }
-const dirty = () => IDS.some(changed) || speed !== savedAll.speed || frames !== savedAll.frames || gloss !== savedAll.gloss || rearranged();
+const dirty = () => IDS.some(changed) || speed !== savedAll.speed || frames !== savedAll.frames || gloss !== savedAll.gloss || rearranged() || !!mod.mirror;
 function sync() {
   for (const b of document.querySelectorAll("button, input")) if (!b.closest("dialog")) b.disabled = busy || (!ready && !b.closest("header, #setup"));
   for (const b of document.querySelectorAll("[data-screen]")) {
